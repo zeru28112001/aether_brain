@@ -33,8 +33,10 @@ class LLMClient:
         self._tokenizer = None
         self._load_error: str | None = None
 
-    def _generate_ollama(self, prompt: str) -> str:
+    def _generate_ollama(self, prompt: str, system: str | None = None) -> str:
         url = self.settings.ollama_base_url.rstrip("/") + "/api/generate"
+        if system:
+            prompt = f"{system}\n\n{prompt}"
         payload = {
             "model": self.settings.model_id,
             "prompt": prompt,
@@ -61,7 +63,7 @@ class LLMClient:
         else:
             self._model, self._tokenizer = load(self.settings.model_id)
 
-    def _generate_mlx(self, prompt: str) -> str:
+    def _generate_mlx(self, prompt: str, system: str | None = None) -> str:
         with self._mlx_lock:
             self._load_mlx()
             import mlx.core as mx  # type: ignore
@@ -73,7 +75,8 @@ class LLMClient:
                 messages = [
                     {
                         "role": "system",
-                        "content": (
+                        "content": system
+                        or (
                             "You are AETHER, a local-first AI assistant. Be concise and practical. "
                             "Answer only the user's request. "
                             "If the user writes in Burmese (Myanmar), reply in clear, natural Burmese."
@@ -107,13 +110,13 @@ class LLMClient:
                 # Release GPU evaluation cache so the next request starts clean.
                 mx.clear_cache()
 
-    def generate(self, prompt: str) -> LLMResult:
+    def generate(self, prompt: str, system: str | None = None) -> LLMResult:
         provider = (self.settings.model_provider or "ollama").lower()
         try:
             if provider == "ollama":
-                text = self._generate_ollama(prompt)
+                text = self._generate_ollama(prompt, system=system)
             elif provider == "mlx":
-                text = self._generate_mlx(prompt)
+                text = self._generate_mlx(prompt, system=system)
             else:
                 raise ValueError(f"Unsupported model_provider: {provider}")
             return LLMResult(text=text, model_id=self.settings.model_id)

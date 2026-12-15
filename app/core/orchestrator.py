@@ -298,24 +298,6 @@ class Orchestrator:
         else:
             tool_note = "No tool calls were executed."
 
-        if self._is_burmese(request.message):
-            facts: list[str] = []
-            if memory_hits:
-                facts.append("Known facts: " + "; ".join(h.content.strip() for h in memory_hits[:5]))
-            if tool_results:
-                facts.append(
-                    "Verified results: "
-                    + "; ".join(
-                        f"{r.tool}: {r.output if r.ok else r.error}" for r in tool_results[:5]
-                    )
-                )
-            fact_block = "\n".join(facts) + "\n" if facts else ""
-            return (
-                "You are AETHER. The user writes in Burmese. Reply only in clear, natural Burmese. "
-                "Be concise. Do not invent facts or claim unexecuted actions.\n\n"
-                f"{fact_block}User: {request.message}\nAnswer:"
-            )
-
         missing = ", ".join(understanding.missing_info) if understanding.missing_info else "none"
         return (
             "You are AETHER Main Brain. Be concise and practical. "
@@ -330,6 +312,30 @@ class Orchestrator:
             f"Missing info: {missing}\n"
             f"Plan:\n{plan_lines}\n\n"
             f"User request: {request.message}"
+        )
+
+    def _build_burmese_system(
+        self,
+        memory_hits: list[MemoryHit],
+        tool_results: list[ToolExecution],
+    ) -> str:
+        """Burmese answers work best with facts in the system role, like training data."""
+        facts: list[str] = []
+        if memory_hits:
+            facts.append("Known facts: " + "; ".join(h.content.strip() for h in memory_hits[:5]))
+        if tool_results:
+            facts.append(
+                "Verified results: "
+                + "; ".join(
+                    f"{r.tool}: {r.output if r.ok else r.error}" for r in tool_results[:5]
+                )
+            )
+        fact_block = ("\n" + "\n".join(facts)) if facts else ""
+        return (
+            "You are AETHER, a local-first AI assistant. Reply in clear, natural Burmese only. "
+            "Be concise. Use the known facts below to answer the user's question directly. "
+            "Do not invent details. If a fact is not available, say you do not know."
+            + fact_block
         )
 
     def _verify(
@@ -392,7 +398,11 @@ class Orchestrator:
         self._update_tool_steps(plan, tool_results)
 
         prompt = self._build_prompt(request, understanding, plan, memory_hits, tool_results)
-        llm_result = self.llm.generate(prompt)
+        if self._is_burmese(request.message):
+            system_prompt = self._build_burmese_system(memory_hits, tool_results)
+            llm_result = self.llm.generate(request.message, system=system_prompt)
+        else:
+            llm_result = self.llm.generate(prompt)
         verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
 
         self._remember_interaction(request, llm_result.text, understanding)
