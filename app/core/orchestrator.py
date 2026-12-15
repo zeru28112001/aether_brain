@@ -162,9 +162,17 @@ class Orchestrator:
     def _attach_tool_steps(self, plan: list[PlanStep], calls: list[dict[str, Any]]) -> list[PlanStep]:
         if not calls:
             return plan
-        last_id = plan[-1].id if plan else "0"
+
+        # Tool execution happens before the final response, so place tool steps
+        # immediately before that final step instead of after it.
+        insert_at = len(plan)
+        anchor = None
+        if plan and any(k in plan[-1].title.lower() for k in ["respond", "generate", "return"]):
+            insert_at = len(plan) - 1
+            anchor = plan[insert_at]
+        previous = plan[insert_at - 1].id if insert_at > 0 else "0"
         next_num = len(plan) + 1
-        previous = last_id
+
         for call in calls:
             blocked = call["requires_approval"] and not call["approved"]
             step = PlanStep(
@@ -176,9 +184,20 @@ class Orchestrator:
                 status="blocked" if blocked else "planned",
                 expected_output="Tool result" if not blocked else "User approval required",
             )
-            plan.append(step)
+            plan.insert(insert_at, step)
+            insert_at += 1
             previous = step.id
             next_num += 1
+
+        if anchor is not None and previous not in anchor.depends_on:
+            anchor.depends_on.append(previous)
+
+        # Renumber after insertion so IDs match displayed order.
+        id_map = {step.id: str(i + 1) for i, step in enumerate(plan)}
+        for step in plan:
+            old_id = step.id
+            step.id = id_map[old_id]
+            step.depends_on = [id_map[d] for d in step.depends_on if d in id_map]
         return plan
 
     def _execute_tool_calls(self, calls: list[dict[str, Any]]) -> list[ToolExecution]:

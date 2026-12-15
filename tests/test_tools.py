@@ -58,7 +58,10 @@ def test_chat_executes_status_tool_and_feeds_prompt() -> None:
     assert len(body["tool_results"]) == 1
     assert body["tool_results"][0]["tool"] == "system.status"
     assert body["tool_results"][0]["ok"] is True
-    assert any(s["agent"] == "tool" and s["status"] == "completed" for s in body["plan"])
+    tool_index = next(i for i, s in enumerate(body["plan"]) if s["agent"] == "tool")
+    response_index = next(i for i, s in enumerate(body["plan"]) if "generate" in s["title"].lower() or "respond" in s["title"].lower())
+    assert body["plan"][tool_index]["status"] == "completed"
+    assert tool_index < response_index
     assert "Tool results (verified facts" in fake.prompts[-1]
 
 
