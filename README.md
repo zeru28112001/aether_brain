@@ -21,8 +21,10 @@ pip install -e ".[dev,llm]"
 cp .env.example .env
 # install MLX-LM in your env if needed:
 # python3 -m pip install -U mlx-lm
-PYTHONPATH=. uvicorn app.main:app --reload
+./scripts/run_server.sh
 ```
+
+The server port comes from `AETHER_PORT` in `.env` (default `8000`).
 
 ## Endpoints
 - `GET /health` - health check
@@ -43,7 +45,8 @@ PYTHONPATH=. uvicorn app.main:app --reload
 
 ## Background runtime
 Jobs are stored in SQLite (`.data/aether_jobs.sqlite3`) and processed by a
-background thread with retry/backoff. To autostart the API on login:
+background thread with retry/backoff. `install_launchd.sh` reads `AETHER_PORT`
+from `.env` (or the shell) when generating the service. To autostart on login:
 
 ```bash
 ./scripts/install_launchd.sh

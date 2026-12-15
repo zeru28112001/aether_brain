@@ -5,7 +5,11 @@ PROJECT_DIR="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 LABEL="com.aether.server"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
-PORT="${AETHER_PORT:-8000}"
+PORT="${AETHER_PORT:-}"
+if [ -z "$PORT" ] && [ -f "$PROJECT_DIR/.env" ]; then
+  PORT="$(grep -E '^AETHER_PORT=' "$PROJECT_DIR/.env" | head -1 | cut -d= -f2- | tr -d '"')"
+fi
+PORT="${PORT:-8000}"
 
 mkdir -p "$HOME/Library/LaunchAgents" "$PROJECT_DIR/.data"
 
@@ -33,6 +37,8 @@ cat > "$PLIST" <<EOF
   <dict>
     <key>PYTHONPATH</key>
     <string>$PROJECT_DIR</string>
+    <key>AETHER_PORT</key>
+    <string>$PORT</string>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
