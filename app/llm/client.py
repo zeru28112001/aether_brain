@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import httpx
+
+from app.core.config import Settings
+
+
+@dataclass
+class LLMResult:
+    text: str
+    model_id: str
+    used_fallback: bool = False
+
+
+class LLMClient:
+    """Local-first LLM client.
+
+    Default provider is MLX-LM (Apple Silicon/local fine-tuning path).
+    Ollama is supported as an optional fallback provider.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._model = None
+        self._tokenizer = None
+        self._load_error: str | None = None
+
+    def _generate_ollama(self, prompt: str) -> str:
+        url = self.settings.ollama_base_url.rstrip("/") + "/api/generate"
+        payload = {
+            "model": self.settings.model_id,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": self.settings.model_temperature,
+                "num_predict": self.settings.model_max_tokens,
+            },
+        }
+        with httpx.Client(timeout=120.0) as client:
+            resp = client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        return str(data.get("response", "")).strip()
+
+    def _load_mlx(self) -> None:
+        if self._model is not None and self._tokenizer is not None:
+            return
+        from mlx_lm import load  # type: ignore
+
+        self._model, self._tokenizer = load(self.settings.model_id)
+
+    def _generate_mlx(self, prompt: str) -> str:
+        self._load_mlx()
+        from mlx_lm import generate  # type: ignore
+        from mlx_lm.sample_utils import make_sampler  # type: ignore
+
+        # Use chat template when available to prevent runaway continuations.
+        if hasattr(self._tokenizer, "apply_chat_template"):
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are AETHER, a local-first AI assistant. Be concise and practical. "
+                        "Answer only the user's request. "
+                        "If the user writes in Burmese (Myanmar), reply in clear, natural Burmese."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ]
+            prompt = self._tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+
+        sampler = make_sampler(temp=self.settings.model_temperature)
+        text = generate(
+            self._model,
+            self._tokenizer,
+            prompt=prompt,
+            max_tokens=self.settings.model_max_tokens,
+            sampler=sampler,
+            verbose=False,
+        )
+        return str(text).strip()
+
+    def generate(self, prompt: str) -> LLMResult:
+        provider = (self.settings.model_provider or "ollama").lower()
+        try:
+            if provider == "ollama":
+                text = self._generate_ollama(prompt)
+            elif provider == "mlx":
+                text = self._generate_mlx(prompt)
+            else:
+                raise ValueError(f"Unsupported model_provider: {provider}")
+            return LLMResult(text=text, model_id=self.settings.model_id)
+        except Exception as e:
+            self._load_error = f"{type(e).__name__}: {e}"
+            return LLMResult(
+                text=f"[LLM fallback] Local model unavailable. Reason: {self._load_error}",
+                model_id=self.settings.model_id,
+                used_fallback=True,
+            )
