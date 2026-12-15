@@ -28,7 +28,22 @@ class Orchestrator:
 
     def _needs_memory(self, intent: str, message: str) -> tuple[bool, str]:
         text = message.lower()
-        memory_markers = ["previous", "last time", "continue", "remember", "my project", "what did we decide", "earlier"]
+        memory_markers = [
+            "previous",
+            "last time",
+            "continue",
+            "remember",
+            "my project",
+            "what did we decide",
+            "what was",
+            "again",
+            "earlier",
+            "before",
+            "did we",
+            "we decided",
+            "remind me",
+            "told you",
+        ]
         if intent == "memory":
             return True, "User requested context from prior work or decisions."
         for marker in memory_markers:

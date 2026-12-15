@@ -63,3 +63,17 @@ def test_memory_retrieval_finds_previous_interaction() -> None:
     assert body["used_memory"] is True
     assert len(body["memory_hits"]) >= 1
     assert any("Atlas" in hit["content"] for hit in body["memory_hits"])
+
+
+def test_recall_question_without_explicit_marker_triggers_memory() -> None:
+    routes._orchestrator.llm = FakeLLM()
+    _reset_memory()
+    client = TestClient(app)
+
+    client.post("/chat", json={"message": "My project name is Atlas"})
+    res = client.post("/chat", json={"message": "what was the project called Atlas again?"})
+
+    body = res.json()
+    assert body["understanding"]["requires_memory"] is True
+    assert body["used_memory"] is True
+    assert any("Atlas" in hit["content"] for hit in body["memory_hits"])
