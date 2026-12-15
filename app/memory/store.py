@@ -110,13 +110,24 @@ class MemoryStore:
         content = content.strip()
         if not content or not self.enabled:
             return None
-        item = MemoryItem(id=str(uuid4()), kind=kind, content=content, metadata=metadata or {})
         if self.backend == "memory":
+            for existing in self._items:
+                if existing.kind == kind and existing.content == content:
+                    return existing.id
+            item = MemoryItem(id=str(uuid4()), kind=kind, content=content, metadata=metadata or {})
             self._items.append(item)
             return item.id
         if self.backend == "postgres":
             assert self._pg is not None
             with self._pg.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM memory_items WHERE kind = %s AND content = %s ORDER BY created_at DESC LIMIT 1",
+                    (kind, content),
+                )
+                row = cur.fetchone()
+                if row:
+                    return str(row[0])
+                item = MemoryItem(id=str(uuid4()), kind=kind, content=content, metadata=metadata or {})
                 cur.execute(
                     "INSERT INTO memory_items (id, kind, content, metadata, created_at) VALUES (%s, %s, %s, %s::jsonb, %s)",
                     (item.id, item.kind, item.content, json.dumps(item.metadata), item.created_at),
