@@ -55,7 +55,11 @@ class LLMClient:
             return
         from mlx_lm import load  # type: ignore
 
-        self._model, self._tokenizer = load(self.settings.model_id)
+        adapter_path = (self.settings.lora_adapter_path or "").strip()
+        if adapter_path:
+            self._model, self._tokenizer = load(self.settings.model_id, adapter_path=adapter_path)
+        else:
+            self._model, self._tokenizer = load(self.settings.model_id)
 
     def _generate_mlx(self, prompt: str) -> str:
         with self._mlx_lock:

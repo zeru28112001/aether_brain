@@ -75,6 +75,7 @@ def health() -> dict:
         "service": "aether",
         "env": settings.env,
         "model_id": settings.model_id,
+        "lora_adapter": settings.lora_adapter_path or None,
         "memory_backend": _memory.backend,
         "mcp_configured": _mcp.is_configured(),
         "runtime_enabled": settings.runtime_enabled,
