@@ -11,16 +11,48 @@ class ChatRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class Understanding(BaseModel):
+    intent: Literal["chat", "plan", "build", "memory", "system"] = "chat"
+    summary: str
+    requires_memory: bool = False
+    memory_reason: str = ""
+    missing_info: list[str] = Field(default_factory=list)
+    requires_tools: bool = False
+    requires_approval: bool = False
+    risk_level: Literal["low", "medium", "high"] = "low"
+
+
 class PlanStep(BaseModel):
     id: str
-    description: str
+    title: str
     agent: str = "orchestrator"
-    status: Literal["pending", "planned", "completed", "skipped"] = "pending"
+    tool: Optional[str] = None
+    depends_on: list[str] = Field(default_factory=list)
+    status: Literal["pending", "planned", "running", "completed", "skipped", "blocked"] = "pending"
+    expected_output: str = ""
+
+
+class Verification(BaseModel):
+    status: Literal["not_run", "passed", "failed", "skipped"] = "not_run"
+    checks: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class MemoryHit(BaseModel):
+    id: str
+    kind: str
+    content: str
+    score: float = 0.0
+    source: str = "memory"
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ChatResponse(BaseModel):
     reply: str
     intent: str
     used_memory: bool = False
+    understanding: Understanding
     plan: list[PlanStep] = Field(default_factory=list)
+    verification: Verification = Field(default_factory=Verification)
+    memory_hits: list[MemoryHit] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
