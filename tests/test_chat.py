@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -10,7 +12,7 @@ def _reset_memory() -> None:
 
 
 class FakeLLM:
-    def generate(self, prompt: str):
+    def generate(self, prompt: str, system: str | None = None):
         class R:
             text = "ok"
             model_id = "fake-model"
@@ -21,9 +23,11 @@ class FakeLLM:
 class RecordingLLM:
     def __init__(self) -> None:
         self.prompts: list[str] = []
+        self.systems: list[str | None] = []
 
-    def generate(self, prompt: str):
+    def generate(self, prompt: str, system: str | None = None):
         self.prompts.append(prompt)
+        self.systems.append(system)
         class R:
             text = "ok"
             model_id = "fake-model"
@@ -104,6 +108,8 @@ def test_burmese_request_triggers_memory_and_burmese_instruction() -> None:
     body = res.json()
     assert res.status_code == 200
     assert body["understanding"]["requires_memory"] is True
-    assert "Reply only in clear, natural Burmese" in fake.prompts[-1]
-    assert "Tool decision" not in fake.prompts[-1]
-    assert "Known facts:" in fake.prompts[-1]
+    assert fake.prompts[-1] == "ငါကိုသိလား"
+    system = fake.systems[-1] or ""
+    assert "Reply in clear, natural Burmese" in system
+    assert "Known facts:" in system
+    assert "Tool decision" not in system

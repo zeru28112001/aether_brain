@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from fastapi.testclient import TestClient
 
 from app.api import routes
@@ -10,7 +12,7 @@ class FakeLLM:
     def __init__(self) -> None:
         self.prompts: list[str] = []
 
-    def generate(self, prompt: str):
+    def generate(self, prompt: str, system: str | None = None):
         self.prompts.append(prompt)
 
         class R:
