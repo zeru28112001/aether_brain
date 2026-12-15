@@ -98,9 +98,12 @@ def test_burmese_request_triggers_memory_and_burmese_instruction() -> None:
     _reset_memory()
     client = TestClient(app)
 
+    client.post("/chat", json={"message": "My project name is Atlas"})
     res = client.post("/chat", json={"message": "ငါကိုသိလား"})
 
     body = res.json()
     assert res.status_code == 200
     assert body["understanding"]["requires_memory"] is True
     assert "Reply only in clear, natural Burmese" in fake.prompts[-1]
+    assert "Tool decision" not in fake.prompts[-1]
+    assert "Known facts:" in fake.prompts[-1]
