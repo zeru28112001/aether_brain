@@ -112,7 +112,7 @@ class Orchestrator:
         plan_lines = "\n".join([f"- {s.id}. {s.title} [{s.status}]" for s in plan[:6]])
         if memory_hits:
             mem_lines = "\n".join([f"- ({h.source}, score={h.score:.2f}) {h.content}" for h in memory_hits[:5]])
-            memory_note = f"Relevant memory context:\n{mem_lines}"
+            memory_note = f"Relevant memory facts (background only, not dialogue to continue):\n{mem_lines}"
         elif understanding.requires_memory:
             memory_note = "Memory was requested, but no relevant memory was found."
         else:
@@ -122,9 +122,9 @@ class Orchestrator:
         return (
             "You are AETHER Main Brain. Be concise and practical. "
             "Answer only the user's request. Do not invent tool results or completed actions. "
-            "Use the memory context above to answer directly when it is relevant. "
-            "Do not repeat memory-storage confirmations. If memory contains the requested fact, "
-            "state that fact directly instead of saying it was recorded again.\n\n"
+            "Treat memory context as background facts, not a conversation to continue. "
+            "Use those facts to answer the user's question directly. "
+            "Never say information was recorded or saved unless the user explicitly asked to save it.\n\n"
             f"Intent: {understanding.intent}\n"
             f"Context decision: {memory_note}\n"
             f"Missing info: {missing}\n"
@@ -147,10 +147,17 @@ class Orchestrator:
     def _remember_interaction(self, request: ChatRequest, reply: str, understanding: Understanding) -> None:
         if self.memory is None or not self.memory.enabled:
             return
-        # Store minimal episodic memory for future context.
-        content = f"User: {request.message}\nAssistant: {reply}"
+        # Store the user's statement as a fact. Keep the assistant reply in metadata only,
+        # so future retrieval does not echo old confirmations as if they were new answers.
+        content = request.message.strip()
+        metadata = {
+            "intent": understanding.intent,
+            "assistant_reply": reply[:500],
+        }
+        if request.session_id:
+            metadata["session_id"] = request.session_id
         try:
-            self.memory.remember(content=content, kind="episodic", metadata={"intent": understanding.intent})
+            self.memory.remember(content=content, kind="episodic", metadata=metadata)
         except Exception:
             pass
 
