@@ -37,9 +37,25 @@ class Orchestrator:
             return "system"
         return "chat"
 
+    @staticmethod
+    def _is_burmese(text: str) -> bool:
+        return any(
+            "\u1000" <= ch <= "\u109f" or "\ua9e0" <= ch <= "\ua9ff" or "\uaa60" <= ch <= "\uaa7f"
+            for ch in text
+        )
+
     def _needs_memory(self, intent: str, message: str) -> tuple[bool, str]:
         text = message.lower()
         memory_markers = [
+            # Burmese recall markers
+            "ငါကိုသိ",
+            "သိလား",
+            "မှတ်မိ",
+            "မှတ်ထား",
+            "အရင်က",
+            "အရင်",
+            "ပြောခဲ့",
+            "ကျွန်တော့် project",
             "previous",
             "last time",
             "continue",
@@ -283,13 +299,21 @@ class Orchestrator:
             tool_note = "No tool calls were executed."
 
         missing = ", ".join(understanding.missing_info) if understanding.missing_info else "none"
+        language_note = ""
+        if self._is_burmese(request.message):
+            language_note = (
+                "The user wrote in Burmese. Reply only in clear, natural Burmese. "
+                "Do not mix English except for unavoidable technical terms. "
+            )
         return (
             "You are AETHER Main Brain. Be concise and practical. "
             "Answer only the user's request. Do not invent tool results or completed actions. "
             "Treat memory and tool results as background facts, not a conversation to continue. "
             "Use those facts to answer the user's question directly. "
             "Do not invent details that are not present in the memory context, tool results, or request. "
-            "Never say information was recorded or saved unless the user explicitly asked to save it.\n\n"
+            "Never say information was recorded or saved unless the user explicitly asked to save it. "
+            + language_note
+            + "\n\n"
             f"Intent: {understanding.intent}\n"
             f"Context decision: {memory_note}\n"
             f"Tool decision: {tool_note}\n"
