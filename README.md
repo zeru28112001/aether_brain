@@ -131,3 +131,26 @@ AETHER_MODEL_ID=qwen2.5:latest
 AETHER_OLLAMA_BASE_URL=http://127.0.0.1:11434
 ```
 Then run `PYTHONPATH=. python3 scripts/smoke_ollama.py`.
+
+## Myanmar LoRA training
+Training data lives in `data/train.jsonl` and `data/valid.jsonl` (chat JSONL).
+
+```bash
+# 1. Add more natural Burmese instruction/response examples to data/*.jsonl
+# 2. Train a small LoRA adapter
+./scripts/train_lora_mlx.sh
+
+# 3. Test the adapter directly
+./scripts/test_lora_mlx.sh ./adapters/aether-mm-lora \
+  "မင်္ဂလာပါ AETHER၊ မင်းကိုယ်တိုင်အကြောင်း မြန်မာလို ပြောပြပါ"
+```
+
+To use the adapter in the API:
+
+```bash
+# .env
+AETHER_LORA_ADAPTER_PATH=./adapters/aether-mm-lora
+```
+
+Restart the server. `GET /health` will show `lora_adapter`. Clear the value to
+go back to the base model. Adapters are ignored by git.
