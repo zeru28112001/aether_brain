@@ -1,0 +1,79 @@
+from fastapi.testclient import TestClient
+
+from app.api import routes
+from app.main import app
+from app.tools.mcp_client import MCPWorkerClient
+from app.tools.registry import ToolRegistry
+
+
+class FakeLLM:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    def generate(self, prompt: str):
+        self.prompts.append(prompt)
+
+        class R:
+            text = "ok"
+            model_id = "fake-model"
+            used_fallback = False
+
+        return R()
+
+
+def test_registry_runs_local_system_status() -> None:
+    registry = ToolRegistry(mcp=MCPWorkerClient())
+    result = registry.execute("system.status", {}, context={"model_provider": "mlx"})
+
+    assert result.ok is True
+    assert result.output["service"] == "aether"
+    assert result.output["model_provider"] == "mlx"
+
+
+def test_registry_enforces_approval() -> None:
+    registry = ToolRegistry(mcp=MCPWorkerClient())
+    registry.register_local(
+        type("Spec", (), {"name": "danger.delete", "description": "danger", "input_schema": {}, "source": "local", "requires_approval": True})(),
+        lambda args, ctx: {"deleted": True},
+    )
+
+    denied = registry.execute("danger.delete", {})
+    allowed = registry.execute("danger.delete", {}, approved=True)
+
+    assert denied.ok is False
+    assert "Approval required" in denied.error
+    assert allowed.ok is True
+
+
+def test_chat_executes_status_tool_and_feeds_prompt() -> None:
+    fake = FakeLLM()
+    routes._orchestrator.llm = fake
+    routes._tools.mcp = MCPWorkerClient()
+    client = TestClient(app)
+
+    res = client.post("/chat", json={"message": "check system status"})
+    body = res.json()
+
+    assert res.status_code == 200
+    assert len(body["tool_results"]) == 1
+    assert body["tool_results"][0]["tool"] == "system.status"
+    assert body["tool_results"][0]["ok"] is True
+    assert any(s["agent"] == "tool" and s["status"] == "completed" for s in body["plan"])
+    assert "Tool results (verified facts" in fake.prompts[-1]
+
+
+def test_tool_endpoints() -> None:
+    routes._tools.mcp = MCPWorkerClient()
+    client = TestClient(app)
+
+    status = client.get("/mcp/status").json()
+    assert status["configured"] is False
+    assert status["reachable"] is False
+
+    tools = client.get("/tools").json()["tools"]
+    names = {t["name"] for t in tools}
+    assert {"system.status", "mcp.status", "tools.list"}.issubset(names)
+
+    called = client.post("/tools/call", json={"tool": "system.status", "arguments": {}}).json()
+    assert called["ok"] is True
+    assert called["tool"] == "system.status"
