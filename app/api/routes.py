@@ -9,7 +9,14 @@ from app.memory.store import MemoryStore
 router = APIRouter()
 
 _llm = LLMClient(settings)
-_memory = MemoryStore(database_url=settings.database_url, backend=settings.memory_backend)
+_memory = MemoryStore(
+    database_url=settings.database_url,
+    backend=settings.memory_backend,
+    embedding_provider_name=settings.embedding_provider,
+    embedding_model=settings.embedding_model,
+    embedding_dim=settings.embedding_dim,
+    vector_enabled=settings.memory_vector_enabled,
+)
 _orchestrator = Orchestrator(llm=_llm, memory=_memory, memory_top_k=settings.memory_top_k)
 
 

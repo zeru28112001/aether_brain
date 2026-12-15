@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://aether:aether@localhost:5432/aether"
     memory_backend: str = "auto"  # auto|postgres|memory|disabled
     memory_top_k: int = 5
+    memory_vector_enabled: bool = True
+    embedding_provider: str = "auto"  # auto|hash|sentence-transformers
+    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_dim: int = 256
 
     # MCP worker
     mcp_worker_url: str = ""
