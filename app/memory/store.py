@@ -144,21 +144,28 @@ class MemoryStore:
     def _search_postgres_exact(self, query: str, limit: int) -> list[MemoryItem]:
         assert self._pg is not None
         q = query.strip()
-        if not q:
+        terms = [t for t in re.split(r"\W+", _normalize(q)) if t]
+        if not q or not terms:
             return []
-        with self._pg.cursor() as cur:
-            cur.execute(
-                """
+        # Score full-phrase matches higher, then add a small score per matched term.
+        score_expr = "(CASE WHEN content ILIKE %s THEN 2.0 ELSE 0.0 END)"
+        score_expr += "".join(
+            " + (CASE WHEN content ILIKE %s THEN 0.2 ELSE 0.0 END)" for _ in terms
+        )
+        where_expr = "content ILIKE %s" + "".join(
+            " OR content ILIKE %s" for _ in terms
+        )
+        patterns = [f"%{q}%"] + [f"%{t}%" for t in terms]
+        sql = f"""
                 SELECT id, kind, content, metadata, created_at,
-                       (CASE WHEN content ILIKE %s THEN 2.0 ELSE 0.0 END)
-                       + (CASE WHEN content ILIKE %s THEN 0.5 ELSE 0.0 END) AS score
+                       {score_expr} AS score
                 FROM memory_items
-                WHERE content ILIKE %s OR content ILIKE %s
+                WHERE {where_expr}
                 ORDER BY score DESC, created_at DESC
                 LIMIT %s
-                """,
-                (f"%{q}%", f"%{q.split()[0]}%" if q.split() else f"%{q}%", f"%{q}%", f"%{q.split()[0]}%" if q.split() else f"%{q}%", limit),
-            )
+                """
+        with self._pg.cursor() as cur:
+            cur.execute(sql, tuple(patterns + patterns + [limit]))
             rows = cur.fetchall()
         out: list[MemoryItem] = []
         for row in rows:
