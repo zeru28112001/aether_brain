@@ -8,6 +8,7 @@ Local-first AI brain scaffold based on the AETHER spec (`AETHER.pdf`).
 - MLX-LM local generation with Ollama fallback
 - Main Brain loop: intent, memory decision, planning, verification
 - Memory: PostgreSQL exact + local vector hybrid (JSONB vectors, no server pgvector needed)
+- Tools/MCP: local tool registry, MCP worker client, approval checks, tool-call endpoints
 - Basic tests
 
 ## Quick start
@@ -25,12 +26,33 @@ PYTHONPATH=. uvicorn app.main:app --reload
 - `GET /health` - health check
 - `POST /chat` - chat/orchestration entrypoint
 - `GET /memory/status` - memory backend + embedding status
+- `GET /mcp/status` - Ubuntu MCP worker connectivity
+- `GET /tools` - list local + MCP tools
+- `POST /tools/call` - execute a tool (set `approved: true` when required)
 
 ## Next steps
-1. MCP worker client for Ubuntu tools
-2. Tool execution + approval flow
-3. Scheduler/background runtime (`launchd`)
-4. Myanmar LoRA fine-tuning with MLX-LM
+1. Scheduler/background runtime (`launchd`)
+2. Retry/recovery for failed tasks
+3. Myanmar LoRA fine-tuning with MLX-LM
+
+## Tools / MCP
+Default tools are local and safe (`system.status`, `mcp.status`, `tools.list`).
+MCP tools are discovered from `AETHER_MCP_WORKER_URL` when configured. A tool can
+require approval via its spec; execution is blocked until `approved: true` is passed.
+
+```bash
+curl http://127.0.0.1:8000/tools
+curl http://127.0.0.1:8000/mcp/status
+
+curl -X POST http://127.0.0.1:8000/tools/call \
+  -H "Content-Type: application/json" \
+  -d '{"tool":"system.status","arguments":{}}'
+
+# via chat
+curl -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message":"check ubuntu status"}'
+```
 
 ## Memory
 Default embedding provider is `auto`: uses `sentence-transformers` when installed,
