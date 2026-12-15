@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 import httpx
@@ -20,6 +21,11 @@ class LLMClient:
     Default provider is MLX-LM (Apple Silicon/local fine-tuning path).
     Ollama is supported as an optional fallback provider.
     """
+
+    # MLX models share one Metal command queue. Concurrent inference aborts the
+    # process with "Completed handler provided after commit call", so every MLX
+    # call must be serialized process-wide.
+    _mlx_lock = threading.RLock()
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -52,39 +58,45 @@ class LLMClient:
         self._model, self._tokenizer = load(self.settings.model_id)
 
     def _generate_mlx(self, prompt: str) -> str:
-        self._load_mlx()
-        from mlx_lm import generate  # type: ignore
-        from mlx_lm.sample_utils import make_sampler  # type: ignore
+        with self._mlx_lock:
+            self._load_mlx()
+            import mlx.core as mx  # type: ignore
+            from mlx_lm import generate  # type: ignore
+            from mlx_lm.sample_utils import make_sampler  # type: ignore
 
-        # Use chat template when available to prevent runaway continuations.
-        if hasattr(self._tokenizer, "apply_chat_template"):
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are AETHER, a local-first AI assistant. Be concise and practical. "
-                        "Answer only the user's request. "
-                        "If the user writes in Burmese (Myanmar), reply in clear, natural Burmese."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ]
-            prompt = self._tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
+            # Use chat template when available to prevent runaway continuations.
+            if hasattr(self._tokenizer, "apply_chat_template"):
+                messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are AETHER, a local-first AI assistant. Be concise and practical. "
+                            "Answer only the user's request. "
+                            "If the user writes in Burmese (Myanmar), reply in clear, natural Burmese."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ]
+                prompt = self._tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
 
-        sampler = make_sampler(temp=self.settings.model_temperature)
-        text = generate(
-            self._model,
-            self._tokenizer,
-            prompt=prompt,
-            max_tokens=self.settings.model_max_tokens,
-            sampler=sampler,
-            verbose=False,
-        )
-        return str(text).strip()
+            sampler = make_sampler(temp=self.settings.model_temperature)
+            try:
+                text = generate(
+                    self._model,
+                    self._tokenizer,
+                    prompt=prompt,
+                    max_tokens=self.settings.model_max_tokens,
+                    sampler=sampler,
+                    verbose=False,
+                )
+                return str(text).strip()
+            finally:
+                # Release GPU evaluation cache so the next request starts clean.
+                mx.clear_cache()
 
     def generate(self, prompt: str) -> LLMResult:
         provider = (self.settings.model_provider or "ollama").lower()
