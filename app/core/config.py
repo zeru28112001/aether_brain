@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     # MCP worker
     mcp_worker_url: str = ""
     mcp_auth_token: str = ""
+    mcp_timeout_s: float = 10.0
 
     model_config = SettingsConfigDict(
         env_prefix="AETHER_",
