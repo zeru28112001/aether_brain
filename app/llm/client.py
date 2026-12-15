@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 
@@ -32,6 +33,20 @@ class LLMClient:
         self._model = None
         self._tokenizer = None
         self._load_error: str | None = None
+
+    @staticmethod
+    def _clean_generation(text: str) -> str:
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+        for marker in (
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+        ):
+            text = text.replace(marker, "")
+        return text.strip()
 
     def _generate_ollama(self, prompt: str, system: str | None = None) -> str:
         url = self.settings.ollama_base_url.rstrip("/") + "/api/generate"
@@ -70,24 +85,25 @@ class LLMClient:
             from mlx_lm import generate  # type: ignore
             from mlx_lm.sample_utils import make_sampler  # type: ignore
 
-            # Use chat template when available to prevent runaway continuations.
-            if hasattr(self._tokenizer, "apply_chat_template"):
+            base_system = system or (
+                "You are AETHER, a local-first AI assistant. Be concise and practical. "
+                "Answer only the user's request. "
+                "If the user writes in Burmese (Myanmar), reply in clear, natural Burmese."
+            )
+
+            def render(system_content: str) -> str:
+                if not hasattr(self._tokenizer, "apply_chat_template"):
+                    return prompt
                 messages = [
-                    {
-                        "role": "system",
-                        "content": system
-                        or (
-                            "You are AETHER, a local-first AI assistant. Be concise and practical. "
-                            "Answer only the user's request. "
-                            "If the user writes in Burmese (Myanmar), reply in clear, natural Burmese."
-                        ),
-                    },
+                    {"role": "system", "content": system_content},
                     {"role": "user", "content": prompt},
                 ]
-                prompt = self._tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
+                return str(
+                    self._tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
                 )
 
             sampler = make_sampler(temp=self.settings.model_temperature)
@@ -95,17 +111,27 @@ class LLMClient:
                 text = generate(
                     self._model,
                     self._tokenizer,
-                    prompt=prompt,
+                    prompt=render(base_system),
                     max_tokens=self.settings.model_max_tokens,
                     sampler=sampler,
                     verbose=False,
                 )
-                text = str(text).strip()
-                # Qwen tool tokens can leak into plain answers; AETHER does not
-                # parse model-emitted tool calls, so remove them defensively.
-                for marker in ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"):
-                    text = text.replace(marker, "")
-                return text.strip()
+                cleaned = self._clean_generation(str(text))
+                if not cleaned:
+                    retry_system = (
+                        base_system
+                        + "\nDo not output reasoning or special tags. Give the final answer now."
+                    )
+                    text = generate(
+                        self._model,
+                        self._tokenizer,
+                        prompt=render(retry_system),
+                        max_tokens=self.settings.model_max_tokens,
+                        sampler=sampler,
+                        verbose=False,
+                    )
+                    cleaned = self._clean_generation(str(text))
+                return cleaned
             finally:
                 # Release GPU evaluation cache so the next request starts clean.
                 mx.clear_cache()
