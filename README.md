@@ -9,6 +9,8 @@ Local-first AI brain scaffold based on the AETHER spec (`AETHER.pdf`).
 - Main Brain loop: intent, memory decision, planning, verification
 - Memory: PostgreSQL exact + local vector hybrid (JSONB vectors, no server pgvector needed)
 - Tools/MCP: local tool registry, MCP worker client, approval checks, tool-call endpoints
+- Background runtime: durable SQLite job queue, scheduler, retry/backoff
+- launchd scripts for autostart
 - Basic tests
 
 ## Quick start
@@ -29,11 +31,40 @@ PYTHONPATH=. uvicorn app.main:app --reload
 - `GET /mcp/status` - Ubuntu MCP worker connectivity
 - `GET /tools` - list local + MCP tools
 - `POST /tools/call` - execute a tool (set `approved: true` when required)
+- `POST /jobs` - enqueue a background chat job
+- `GET /jobs` / `GET /jobs/{id}` - inspect jobs
+- `POST /jobs/{id}/retry` - manually retry a failed/dead job
+- `GET /runtime/status` - scheduler state and job counts
 
 ## Next steps
-1. Scheduler/background runtime (`launchd`)
-2. Retry/recovery for failed tasks
-3. Myanmar LoRA fine-tuning with MLX-LM
+1. Remote dashboard / monitoring UI
+2. Myanmar LoRA fine-tuning with MLX-LM
+3. Connect a real Ubuntu MCP worker
+
+## Background runtime
+Jobs are stored in SQLite (`.data/aether_jobs.sqlite3`) and processed by a
+background thread with retry/backoff. To autostart the API on login:
+
+```bash
+./scripts/install_launchd.sh
+```
+
+Uninstall:
+
+```bash
+./scripts/uninstall_launchd.sh
+```
+
+Enqueue a job:
+
+```bash
+curl -X POST http://127.0.0.1:8000/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"message":"check system status"}'
+
+curl http://127.0.0.1:8000/jobs
+curl http://127.0.0.1:8000/runtime/status
+```
 
 ## Tools / MCP
 Default tools are local and safe (`system.status`, `mcp.status`, `tools.list`).
