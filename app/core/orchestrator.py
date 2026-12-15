@@ -124,6 +124,7 @@ class Orchestrator:
             "Answer only the user's request. Do not invent tool results or completed actions. "
             "Treat memory context as background facts, not a conversation to continue. "
             "Use those facts to answer the user's question directly. "
+            "Do not invent details that are not present in the memory context or the user's request. "
             "Never say information was recorded or saved unless the user explicitly asked to save it.\n\n"
             f"Intent: {understanding.intent}\n"
             f"Context decision: {memory_note}\n"
