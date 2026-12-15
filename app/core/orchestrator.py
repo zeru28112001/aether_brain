@@ -1,11 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
-from app.core.schemas import ChatRequest, ChatResponse, MemoryHit, PlanStep, Understanding, Verification
+from app.core.schemas import (
+    ChatRequest,
+    ChatResponse,
+    MemoryHit,
+    PlanStep,
+    ToolExecution,
+    Understanding,
+    Verification,
+)
 from app.llm.client import LLMClient
 from app.memory.store import MemoryStore
+from app.tools.registry import ToolRegistry
 
 
 @dataclass
@@ -13,6 +22,8 @@ class Orchestrator:
     llm: LLMClient
     memory: Optional[MemoryStore] = None
     memory_top_k: int = 5
+    tools: Optional[ToolRegistry] = None
+    tool_context: dict[str, Any] = field(default_factory=dict)
 
     def _detect_intent(self, message: str) -> str:
         text = message.lower()
@@ -22,7 +33,7 @@ class Orchestrator:
             return "plan"
         if any(k in text for k in ["remember", "previous", "last time", "continue", "my project", "what did we decide"]):
             return "memory"
-        if any(k in text for k in ["status", "health", "version", "model"]):
+        if any(k in text for k in ["status", "health", "version", "model", "ubuntu", "worker", "tools"]):
             return "system"
         return "chat"
 
@@ -105,6 +116,102 @@ class Orchestrator:
             PlanStep(id="3", title="Generate direct response", agent="orchestrator", status="planned", depends_on=["1"], expected_output="Direct answer"),
         ]
 
+    def _tool_calls(self, request: ChatRequest, understanding: Understanding) -> list[dict[str, Any]]:
+        """Resolve tool calls from explicit metadata or simple request patterns."""
+        metadata = request.metadata
+        raw_calls: list[dict[str, Any]] = []
+
+        explicit = metadata.get("tool_calls")
+        if isinstance(explicit, list):
+            for item in explicit:
+                if isinstance(item, dict) and item.get("name"):
+                    raw_calls.append(
+                        {"name": str(item["name"]), "arguments": item.get("arguments") if isinstance(item.get("arguments"), dict) else {}}
+                    )
+        if isinstance(metadata.get("tool"), str) and metadata["tool"]:
+            raw_calls.append(
+                {"name": metadata["tool"], "arguments": metadata.get("arguments") if isinstance(metadata.get("arguments"), dict) else {}}
+            )
+
+        text = request.message.lower()
+        if not raw_calls:
+            if "ubuntu status" in text or "worker status" in text or "check mcp" in text:
+                raw_calls.append({"name": "mcp.status", "arguments": {}})
+            elif "list tools" in text or "available tools" in text or "what tools" in text:
+                raw_calls.append({"name": "tools.list", "arguments": {}})
+            elif understanding.intent == "system" and any(k in text for k in ["status", "health", "model"]):
+                raw_calls.append({"name": "system.status", "arguments": {}})
+
+        approved_all = bool(metadata.get("approved", False))
+        approved_names = set(metadata.get("approved_tools") or [])
+        calls: list[dict[str, Any]] = []
+        for call in raw_calls:
+            name = call["name"]
+            spec = self.tools.get_spec(name) if self.tools else None
+            approved = approved_all or name in approved_names
+            calls.append(
+                {
+                    "name": name,
+                    "arguments": call["arguments"],
+                    "approved": approved,
+                    "requires_approval": bool(spec and spec.requires_approval),
+                }
+            )
+        return calls
+
+    def _attach_tool_steps(self, plan: list[PlanStep], calls: list[dict[str, Any]]) -> list[PlanStep]:
+        if not calls:
+            return plan
+        last_id = plan[-1].id if plan else "0"
+        next_num = len(plan) + 1
+        previous = last_id
+        for call in calls:
+            blocked = call["requires_approval"] and not call["approved"]
+            step = PlanStep(
+                id=str(next_num),
+                title=f"Execute tool: {call['name']}",
+                agent="tool",
+                tool=call["name"],
+                depends_on=[previous] if previous else [],
+                status="blocked" if blocked else "planned",
+                expected_output="Tool result" if not blocked else "User approval required",
+            )
+            plan.append(step)
+            previous = step.id
+            next_num += 1
+        return plan
+
+    def _execute_tool_calls(self, calls: list[dict[str, Any]]) -> list[ToolExecution]:
+        results: list[ToolExecution] = []
+        for call in calls:
+            if self.tools is None:
+                results.append(
+                    ToolExecution(
+                        tool=call["name"],
+                        ok=False,
+                        error="Tool registry is not configured",
+                    )
+                )
+                continue
+            outcome = self.tools.execute(
+                call["name"],
+                call["arguments"],
+                approved=call["approved"],
+                context=self.tool_context,
+            )
+            results.append(
+                ToolExecution(tool=outcome.tool, ok=outcome.ok, output=outcome.output, error=outcome.error)
+            )
+        return results
+
+    def _update_tool_steps(self, plan: list[PlanStep], results: list[ToolExecution]) -> None:
+        tool_steps = [s for s in plan if s.agent == "tool"]
+        for step, result in zip(tool_steps, results):
+            if result.ok:
+                step.status = "completed"
+            else:
+                step.status = "blocked" if "approval required" in result.error.lower() else "failed"
+
     def _retrieve_memory(self, request: ChatRequest, understanding: Understanding) -> tuple[list[MemoryHit], list[str]]:
         warnings: list[str] = []
         if not understanding.requires_memory:
@@ -118,8 +225,6 @@ class Orchestrator:
             warnings.append(f"Memory retrieval failed: {type(e).__name__}: {e}")
             return [], warnings
 
-        # Ignore an exact copy of the current question so it cannot outrank the
-        # real stored fact (e.g. "continue my previous project Atlas").
         current = " ".join(request.message.strip().lower().split())
         hits = [
             MemoryHit(**row)
@@ -130,8 +235,15 @@ class Orchestrator:
             warnings.append("Memory retrieval ran (hybrid) but no relevant memory was found.")
         return hits, warnings
 
-    def _build_prompt(self, request: ChatRequest, understanding: Understanding, plan: list[PlanStep], memory_hits: list[MemoryHit]) -> str:
-        plan_lines = "\n".join([f"- {s.id}. {s.title} [{s.status}]" for s in plan[:6]])
+    def _build_prompt(
+        self,
+        request: ChatRequest,
+        understanding: Understanding,
+        plan: list[PlanStep],
+        memory_hits: list[MemoryHit],
+        tool_results: list[ToolExecution],
+    ) -> str:
+        plan_lines = "\n".join([f"- {s.id}. {s.title} [{s.status}]" for s in plan[:8]])
         if memory_hits:
             mem_lines = "\n".join([f"- ({h.source}, score={h.score:.2f}) {h.content}" for h in memory_hits[:5]])
             memory_note = f"Relevant memory facts (background only, not dialogue to continue):\n{mem_lines}"
@@ -140,40 +252,72 @@ class Orchestrator:
         else:
             memory_note = "No memory retrieval needed."
 
+        if tool_results:
+            tool_lines = "\n".join(
+                [
+                    f"- {r.tool}: {'OK' if r.ok else 'FAILED'} {r.output if r.ok else r.error}"
+                    for r in tool_results
+                ]
+            )
+            tool_note = f"Tool results (verified facts; do not claim unexecuted actions):\n{tool_lines}"
+        else:
+            tool_note = "No tool calls were executed."
+
         missing = ", ".join(understanding.missing_info) if understanding.missing_info else "none"
         return (
             "You are AETHER Main Brain. Be concise and practical. "
             "Answer only the user's request. Do not invent tool results or completed actions. "
-            "Treat memory context as background facts, not a conversation to continue. "
+            "Treat memory and tool results as background facts, not a conversation to continue. "
             "Use those facts to answer the user's question directly. "
-            "Do not invent details that are not present in the memory context or the user's request. "
+            "Do not invent details that are not present in the memory context, tool results, or request. "
             "Never say information was recorded or saved unless the user explicitly asked to save it.\n\n"
             f"Intent: {understanding.intent}\n"
             f"Context decision: {memory_note}\n"
+            f"Tool decision: {tool_note}\n"
             f"Missing info: {missing}\n"
             f"Plan:\n{plan_lines}\n\n"
             f"User request: {request.message}"
         )
 
-    def _verify(self, reply: str, understanding: Understanding, memory_hits: list[MemoryHit]) -> Verification:
+    def _verify(
+        self,
+        reply: str,
+        understanding: Understanding,
+        memory_hits: list[MemoryHit],
+        tool_results: list[ToolExecution],
+    ) -> Verification:
         checks = ["non_empty_reply"]
         if not reply.strip():
             return Verification(status="failed", checks=checks, notes="LLM returned empty reply")
+
+        notes = []
         if understanding.requires_memory:
             checks.append("memory_retrieval_attempted")
             if memory_hits:
                 checks.append("memory_context_injected")
-                return Verification(status="passed", checks=checks, notes="Response generated with retrieved memory context.")
-            return Verification(status="passed", checks=checks, notes="Memory retrieval attempted; no relevant context found.")
+                notes.append("Response generated with retrieved memory context.")
+            else:
+                notes.append("Memory retrieval attempted; no relevant context found.")
+
+        if tool_results:
+            checks.append("tool_execution_attempted")
+            if all(r.ok for r in tool_results):
+                checks.append("tool_execution_passed")
+                notes.append("All planned tool calls succeeded.")
+                return Verification(status="passed", checks=checks, notes=" ".join(notes))
+            checks.append("tool_execution_failed")
+            notes.append("One or more tool calls failed or need approval.")
+            return Verification(status="failed", checks=checks, notes=" ".join(notes))
+
+        if notes:
+            return Verification(status="passed", checks=checks, notes=" ".join(notes))
         return Verification(status="passed", checks=checks, notes="Basic response checks passed.")
 
     def _remember_interaction(self, request: ChatRequest, reply: str, understanding: Understanding) -> None:
         if self.memory is None or not self.memory.enabled:
             return
-        # Store the user's statement as a fact. Keep the assistant reply in metadata only,
-        # so future retrieval does not echo old confirmations as if they were new answers.
         content = request.message.strip()
-        metadata = {
+        metadata: dict[str, Any] = {
             "intent": understanding.intent,
             "assistant_reply": reply[:500],
         }
@@ -188,11 +332,16 @@ class Orchestrator:
         understanding = self._assess_request(request)
         plan = self._build_plan(understanding)
         memory_hits, memory_warnings = self._retrieve_memory(request, understanding)
-        prompt = self._build_prompt(request, understanding, plan, memory_hits)
-        llm_result = self.llm.generate(prompt)
-        verification = self._verify(llm_result.text, understanding, memory_hits)
 
-        # Save interaction after generation so future "previous/continue" queries can retrieve it.
+        tool_calls = self._tool_calls(request, understanding)
+        plan = self._attach_tool_steps(plan, tool_calls)
+        tool_results = self._execute_tool_calls(tool_calls)
+        self._update_tool_steps(plan, tool_results)
+
+        prompt = self._build_prompt(request, understanding, plan, memory_hits, tool_results)
+        llm_result = self.llm.generate(prompt)
+        verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
+
         self._remember_interaction(request, llm_result.text, understanding)
 
         warnings: list[str] = []
@@ -201,6 +350,9 @@ class Orchestrator:
             warnings.append("Request may be missing details: " + ", ".join(understanding.missing_info))
         if llm_result.used_fallback:
             warnings.append("LLM fallback active: install/configure local model runtime.")
+        for result in tool_results:
+            if not result.ok:
+                warnings.append(f"Tool execution failed: {result.tool}: {result.error}")
 
         return ChatResponse(
             reply=llm_result.text,
@@ -210,5 +362,6 @@ class Orchestrator:
             plan=plan,
             verification=verification,
             memory_hits=memory_hits,
+            tool_results=tool_results,
             warnings=warnings,
         )

@@ -47,6 +47,19 @@ class MemoryHit(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class ToolExecution(BaseModel):
+    tool: str
+    ok: bool
+    output: Any = None
+    error: str = ""
+
+
+class ToolCallRequest(BaseModel):
+    tool: str = Field(min_length=1)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    approved: bool = False
+
+
 class ChatResponse(BaseModel):
     reply: str
     intent: str
@@ -55,4 +68,5 @@ class ChatResponse(BaseModel):
     plan: list[PlanStep] = Field(default_factory=list)
     verification: Verification = Field(default_factory=Verification)
     memory_hits: list[MemoryHit] = Field(default_factory=list)
+    tool_results: list[ToolExecution] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
