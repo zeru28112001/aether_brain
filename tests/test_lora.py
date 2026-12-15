@@ -7,6 +7,11 @@ from app.core.config import Settings
 from app.llm.client import LLMClient
 
 
+def test_clean_generation_removes_think_and_tool_tokens() -> None:
+    raw = "<think>hidden reasoning</think>\n<tool_call>final answer</tool_call>"
+    assert LLMClient._clean_generation(raw) == "final answer"
+
+
 def test_mlx_load_uses_lora_adapter_when_configured(monkeypatch) -> None:
     calls: list[tuple[str, str | None]] = []
     mlx_lm = types.ModuleType("mlx_lm")
