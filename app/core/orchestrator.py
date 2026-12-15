@@ -103,7 +103,14 @@ class Orchestrator:
             warnings.append(f"Memory retrieval failed: {type(e).__name__}: {e}")
             return [], warnings
 
-        hits = [MemoryHit(**row) for row in rows]
+        # Ignore an exact copy of the current question so it cannot outrank the
+        # real stored fact (e.g. "continue my previous project Atlas").
+        current = " ".join(request.message.strip().lower().split())
+        hits = [
+            MemoryHit(**row)
+            for row in rows
+            if " ".join(str(row.get("content", "")).strip().lower().split()) != current
+        ]
         if not hits:
             warnings.append("Memory retrieval ran (hybrid) but no relevant memory was found.")
         return hits, warnings
