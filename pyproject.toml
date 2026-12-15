@@ -19,6 +19,10 @@ dev = [
 llm = [
   "mlx-lm>=0.20.0",
 ]
+memory = [
+  "psycopg[binary]>=3.2.0",
+  "pgvector>=0.3.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -15,6 +15,8 @@ class Settings(BaseSettings):
 
     # Memory / DB
     database_url: str = "postgresql+psycopg://aether:aether@localhost:5432/aether"
+    memory_backend: str = "auto"  # auto|postgres|memory|disabled
+    memory_top_k: int = 5
 
     # MCP worker
     mcp_worker_url: str = ""
