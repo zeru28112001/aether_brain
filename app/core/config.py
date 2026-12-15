@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     mcp_auth_token: str = ""
     mcp_timeout_s: float = 10.0
 
+    # Background runtime
+    runtime_enabled: bool = True
+    jobs_db_path: str = ".data/aether_jobs.sqlite3"
+    job_poll_interval_s: float = 2.0
+    job_max_attempts: int = 3
+
     model_config = SettingsConfigDict(
         env_prefix="AETHER_",
         env_file=".env",
