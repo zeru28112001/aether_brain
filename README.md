@@ -134,6 +134,14 @@ Then run `PYTHONPATH=. python3 scripts/smoke_ollama.py`.
 
 ## Myanmar LoRA training
 Training data lives in `data/train.jsonl` and `data/valid.jsonl` (chat JSONL).
+It combines AETHER-specific examples with a filtered subset of
+[chuuhtetnaing/myanmar-instruction-tuning-dataset](https://huggingface.co/datasets/chuuhtetnaing/myanmar-instruction-tuning-dataset)
+(credit to its original source datasets; see that dataset card for details).
+Regenerate the mix with:
+
+```bash
+python3 scripts/prepare_myanmar_data.py
+```
 
 ```bash
 # 1. Add more natural Burmese instruction/response examples to data/*.jsonl
