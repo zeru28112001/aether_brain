@@ -18,6 +18,19 @@ class FakeLLM:
         return R()
 
 
+class RecordingLLM:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    def generate(self, prompt: str):
+        self.prompts.append(prompt)
+        class R:
+            text = "ok"
+            model_id = "fake-model"
+            used_fallback = False
+        return R()
+
+
 def test_chat_placeholder() -> None:
     routes._orchestrator.llm = FakeLLM()
     client = TestClient(app)
@@ -77,3 +90,17 @@ def test_recall_question_without_explicit_marker_triggers_memory() -> None:
     assert body["understanding"]["requires_memory"] is True
     assert body["used_memory"] is True
     assert any("Atlas" in hit["content"] for hit in body["memory_hits"])
+
+
+def test_burmese_request_triggers_memory_and_burmese_instruction() -> None:
+    fake = RecordingLLM()
+    routes._orchestrator.llm = fake
+    _reset_memory()
+    client = TestClient(app)
+
+    res = client.post("/chat", json={"message": "ငါကိုသိလား"})
+
+    body = res.json()
+    assert res.status_code == 200
+    assert body["understanding"]["requires_memory"] is True
+    assert "Reply only in clear, natural Burmese" in fake.prompts[-1]
