@@ -97,7 +97,12 @@ class LLMClient:
                     sampler=sampler,
                     verbose=False,
                 )
-                return str(text).strip()
+                text = str(text).strip()
+                # Qwen tool tokens can leak into plain answers; AETHER does not
+                # parse model-emitted tool calls, so remove them defensively.
+                for marker in ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"):
+                    text = text.replace(marker, "")
+                return text.strip()
             finally:
                 # Release GPU evaluation cache so the next request starts clean.
                 mx.clear_cache()
