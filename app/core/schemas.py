@@ -60,6 +60,27 @@ class ToolCallRequest(BaseModel):
     approved: bool = False
 
 
+class JobRequest(BaseModel):
+    message: str = Field(min_length=1)
+    session_id: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    max_attempts: int = Field(default=3, ge=1, le=10)
+
+
+class JobStatus(BaseModel):
+    id: str
+    kind: str
+    status: str
+    attempts: int
+    max_attempts: int
+    created_at: str
+    updated_at: str
+    next_run_at: float = 0.0
+    last_error: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    result: Optional[dict[str, Any]] = None
+
+
 class ChatResponse(BaseModel):
     reply: str
     intent: str
