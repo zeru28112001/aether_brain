@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -63,6 +64,12 @@ class Orchestrator:
             "my project",
             "what did we decide",
             "what was",
+            "what is my",
+            "what's my",
+            "whats my",
+            "who am i",
+            "do you remember",
+            "do you know my",
             "again",
             "earlier",
             "before",
@@ -70,12 +77,21 @@ class Orchestrator:
             "we decided",
             "remind me",
             "told you",
+            "my favorite",
+            "my name",
+            "i like",
+            "i prefer",
+            "i am ",
+            "i'm ",
         ]
         if intent == "memory":
             return True, "User requested context from prior work or decisions."
         for marker in memory_markers:
             if marker in text:
                 return True, f"Message references prior context ('{marker}')."
+        # Personal recall questions ("what color ... my ...?") often need memory.
+        if "my " in text and any(k in text for k in ["what", "which", "who", "when", "where", "color", "name", "favorite", "favourite"]):
+            return True, "Message asks about user-specific information."
         return False, ""
 
     def _assess_request(self, request: ChatRequest) -> Understanding:
@@ -372,6 +388,56 @@ class Orchestrator:
             return Verification(status="passed", checks=checks, notes=" ".join(notes))
         return Verification(status="passed", checks=checks, notes="Basic response checks passed.")
 
+    def _extract_memory_facts(self, message: str) -> list[tuple[str, str]]:
+        """Return (kind, fact) pairs worth persisting as long-term memory."""
+        raw = message.strip()
+        text = " ".join(raw.split())
+        low = text.lower()
+        facts: list[tuple[str, str]] = []
+
+        # Explicit remember requests.
+        m = re.search(r"\bremember(?:\s+(?:this|that))?\s*[:,-]?\s+(.+)$", text, flags=re.I)
+        if m:
+            fact = m.group(1).strip().rstrip(".! ")
+            if fact:
+                facts.append(("fact", fact))
+
+        # Clear personal preferences / identity statements.
+        pref_patterns = [
+            r"\bmy\s+favorite\s+[a-z0-9 _-]+\s+(?:is|=)\s+[^.?!]+",
+            r"\bmy\s+favourite\s+[a-z0-9 _-]+\s+(?:is|=)\s+[^.?!]+",
+            r"\bmy\s+name\s+is\s+[^.?!]+",
+            r"\bmy\s+project(?:\s+name)?\s+is\s+[^.?!]+",
+            r"\bi\s+(?:prefer|like|love|hate)\s+[^.?!]+",
+            r"\bi\s+am\s+[^.?!]+",
+            r"\bi'm\s+[^.?!]+",
+        ]
+        for pat in pref_patterns:
+            for match in re.finditer(pat, text, flags=re.I):
+                fact = match.group(0).strip().rstrip(".! ")
+                # Skip long assistant-like/complex utterances.
+                if 3 <= len(fact) <= 160:
+                    facts.append(("fact", fact))
+
+        # Fallback: store short, declarative first-person/project statements.
+        if not facts:
+            is_question = "?" in low
+            starts_like_fact = low.startswith(("my ", "i ", "i'm ", "we ", "our "))
+            has_fact_cue = any(k in low for k in [" is ", " are ", " =", " prefer ", " like ", " love ", " hate ", " use ", " using "])
+            if (not is_question) and starts_like_fact and has_fact_cue and len(text) <= 180:
+                facts.append(("episodic", text))
+
+        # Deduplicate preserving order.
+        seen: set[str] = set()
+        out: list[tuple[str, str]] = []
+        for kind, fact in facts:
+            key = " ".join(fact.lower().split())
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append((kind, fact))
+        return out
+
     def _remember_interaction(self, request: ChatRequest, reply: str, understanding: Understanding) -> None:
         if self.memory is None or not self.memory.enabled:
             return
@@ -387,8 +453,14 @@ class Orchestrator:
             if request.session_id:
                 self.memory.add_message(request.session_id, "user", content, metadata={"intent": understanding.intent})
                 self.memory.add_message(request.session_id, "assistant", reply, metadata={"intent": understanding.intent})
-            # Store only clear user statements as long-term memory facts.
-            self.memory.remember(content=content, kind="episodic", metadata=metadata)
+
+            # Store explicit/clear user facts for cross-session recall.
+            facts = self._extract_memory_facts(content)
+            if facts:
+                for kind, fact in facts:
+                    meta = {**metadata, "source_type": "user_fact", "raw_message": content[:500]}
+                    self.memory.remember(content=fact, kind=kind, metadata=meta)
+            # Do not store arbitrary questions as long-term facts.
         except Exception:
             pass
 

@@ -87,6 +87,12 @@ def chat(payload: ChatRequest) -> ChatResponse:
     return _orchestrator.handle_chat(payload)
 
 
+@router.get("/sessions/{session_id}/messages")
+def session_messages(session_id: str, limit: int = 50) -> dict:
+    messages = _memory.get_recent_messages(session_id, limit=limit)
+    return {"session_id": session_id, "messages": messages}
+
+
 @router.get("/memory/status")
 def memory_status() -> dict:
     return _memory.status()
