@@ -11,9 +11,11 @@ from app.tools.registry import ToolRegistry
 class FakeLLM:
     def __init__(self) -> None:
         self.prompts: list[str] = []
+        self.messages = []
 
-    def generate(self, prompt: str, system: str | None = None):
+    def generate(self, prompt: str, system: str | None = None, messages=None):
         self.prompts.append(prompt)
+        self.messages.append(messages)
 
         class R:
             text = "ok"
@@ -64,7 +66,13 @@ def test_chat_executes_status_tool_and_feeds_prompt() -> None:
     response_index = next(i for i, s in enumerate(body["plan"]) if "generate" in s["title"].lower() or "respond" in s["title"].lower())
     assert body["plan"][tool_index]["status"] == "completed"
     assert tool_index < response_index
-    assert "Tool results (verified facts" in fake.prompts[-1]
+    # Context is now passed via chat messages/system prompt (supports session history).
+    joined = " ".join(
+        [fake.prompts[-1]]
+        + [m.get("content", "") for m in (fake.messages[-1] or []) if isinstance(m, dict)]
+    )
+    assert "tool results" in joined.lower()
+    assert "system.status" in joined
 
 
 def test_tool_endpoints() -> None:

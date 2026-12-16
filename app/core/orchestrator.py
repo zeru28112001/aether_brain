@@ -383,9 +383,53 @@ class Orchestrator:
         if request.session_id:
             metadata["session_id"] = request.session_id
         try:
+            # Store session chat history for same-session recall.
+            if request.session_id:
+                self.memory.add_message(request.session_id, "user", content, metadata={"intent": understanding.intent})
+                self.memory.add_message(request.session_id, "assistant", reply, metadata={"intent": understanding.intent})
+            # Store only clear user statements as long-term memory facts.
             self.memory.remember(content=content, kind="episodic", metadata=metadata)
         except Exception:
             pass
+
+    def _recent_messages(self, request: ChatRequest) -> list[dict[str, str]]:
+        if not request.session_id or self.memory is None or not self.memory.enabled:
+            return []
+        try:
+            rows = self.memory.get_recent_messages(request.session_id, limit=10)
+        except Exception:
+            return []
+        out: list[dict[str, str]] = []
+        for row in rows:
+            role = str(row.get("role", "user"))
+            if role not in {"user", "assistant"}:
+                continue
+            content = str(row.get("content", "")).strip()
+            if content:
+                out.append({"role": role, "content": content})
+        return out
+
+    def _build_system_prompt(self, memory_hits: list[MemoryHit], tool_results: list[ToolExecution]) -> str:
+        facts: list[str] = []
+        if memory_hits:
+            facts.append("Known facts from memory: " + "; ".join(h.content.strip() for h in memory_hits[:5]))
+        if tool_results:
+            facts.append(
+                "Verified tool results: "
+                + "; ".join(f"{r.tool}: {r.output if r.ok else r.error}" for r in tool_results[:5])
+            )
+        fact_block = ("\n" + "\n".join(facts)) if facts else ""
+        return (
+            "You are AETHER, a local-first AI assistant. Primary language is English. "
+            "Be clear, concise, practical, and correct. Do the task the user asked for. "
+            "Answer direct questions directly. If the user asks a yes/no question, give the yes/no answer first, then a brief explanation. "
+            "Use conversation history when the user refers to earlier messages. "
+            "Use known facts/tool results when relevant. Do not invent facts, memory, or tool results. "
+            "If information is missing or unclear, say so briefly or ask one focused question. "
+            "If the user writes in Burmese or mixes Burmese and English, understand it and reply naturally; "
+            "reply in English by default unless the user asks for Burmese."
+            + fact_block
+        )
 
     def handle_chat(self, request: ChatRequest) -> ChatResponse:
         understanding = self._assess_request(request)
@@ -397,14 +441,21 @@ class Orchestrator:
         tool_results = self._execute_tool_calls(tool_calls)
         self._update_tool_steps(plan, tool_results)
 
-        prompt = self._build_prompt(request, understanding, plan, memory_hits, tool_results)
+        history = self._recent_messages(request)
+        # Avoid duplicating the current user message if it was already stored.
+        if history and history[-1].get("role") == "user" and history[-1].get("content") == request.message.strip():
+            history = history[:-1]
+
         if self._is_burmese(request.message):
             system_prompt = self._build_burmese_system(memory_hits, tool_results)
-            llm_result = self.llm.generate(request.message, system=system_prompt)
+            messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": request.message}]
+            llm_result = self.llm.generate(request.message, system=system_prompt, messages=messages)
         else:
-            llm_result = self.llm.generate(prompt)
-        verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
+            system_prompt = self._build_system_prompt(memory_hits, tool_results)
+            messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": request.message}]
+            llm_result = self.llm.generate(request.message, system=system_prompt, messages=messages)
 
+        verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
         self._remember_interaction(request, llm_result.text, understanding)
 
         warnings: list[str] = []

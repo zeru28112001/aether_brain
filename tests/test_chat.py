@@ -12,7 +12,7 @@ def _reset_memory() -> None:
 
 
 class FakeLLM:
-    def generate(self, prompt: str, system: str | None = None):
+    def generate(self, prompt: str, system: str | None = None, messages=None):
         class R:
             text = "ok"
             model_id = "fake-model"
@@ -24,10 +24,12 @@ class RecordingLLM:
     def __init__(self) -> None:
         self.prompts: list[str] = []
         self.systems: list[str | None] = []
+        self.messages = []
 
-    def generate(self, prompt: str, system: str | None = None):
+    def generate(self, prompt: str, system: str | None = None, messages=None):
         self.prompts.append(prompt)
         self.systems.append(system)
+        self.messages.append(messages)
         class R:
             text = "ok"
             model_id = "fake-model"

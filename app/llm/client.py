@@ -36,6 +36,7 @@ class LLMClient:
 
     @staticmethod
     def _clean_generation(text: str) -> str:
+        # Remove hidden reasoning / tool blocks.
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
         for marker in (
             "<think>",
@@ -46,11 +47,38 @@ class LLMClient:
             "</tool_response>",
         ):
             text = text.replace(marker, "")
-        return text.strip()
 
-    def _generate_ollama(self, prompt: str, system: str | None = None) -> str:
+        # Strip ChatML/special control tokens that some local models leak.
+        text = re.sub(r"<\|[^|>]{0,80}\|>", "", text)
+        for marker in ("<|im_start|>", "<|im_end|>", "<|endoftext|>"):
+            text = text.replace(marker, "")
+
+        # Remove leaked role prefixes (common when control tokens are stripped).
+        text = re.sub(r"(?im)^\s*(system|user|assistant|tool)\s*:\s*", "", text)
+        text = re.sub(r"(?im)^\s*(system|user|assistant|tool)\s*$", "", text)
+        # Handle "assistant\n..." left after token removal mid-text.
+        text = re.sub(r"(?im)(?<=\n)\s*(system|user|assistant|tool)\s*(?=\n)", "", text)
+
+        # Drop non-printable/control chars except normal whitespace.
+        cleaned_chars: list[str] = []
+        for ch in text:
+            if ch in "\n\t\r" or ch.isprintable():
+                cleaned_chars.append(ch)
+        text = "".join(cleaned_chars)
+
+        # Collapse excessive blank lines and trim.
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text
+
+    def _generate_ollama(self, prompt: str, system: str | None = None, messages: list[dict[str, str]] | None = None) -> str:
         url = self.settings.ollama_base_url.rstrip("/") + "/api/generate"
-        if system:
+        if messages:
+            lines = []
+            for m in messages:
+                role = str(m.get("role", "user")).upper()
+                lines.append(f"{role}: {m.get('content','')}")
+            prompt = "\n\n".join(lines) + "\n\nASSISTANT:"
+        elif system:
             prompt = f"{system}\n\n{prompt}"
         payload = {
             "model": self.settings.model_id,
@@ -78,7 +106,7 @@ class LLMClient:
         else:
             self._model, self._tokenizer = load(self.settings.model_id)
 
-    def _generate_mlx(self, prompt: str, system: str | None = None) -> str:
+    def _generate_mlx(self, prompt: str, system: str | None = None, messages: list[dict[str, str]] | None = None) -> str:
         with self._mlx_lock:
             self._load_mlx()
             import mlx.core as mx  # type: ignore
@@ -86,21 +114,30 @@ class LLMClient:
             from mlx_lm.sample_utils import make_sampler  # type: ignore
 
             base_system = system or (
-                "You are AETHER, a local-first AI assistant. Be concise and practical. "
+                "You are AETHER, a local-first AI assistant. Be concise, practical, and natural. "
                 "Answer only the user's request. "
-                "If the user writes in Burmese (Myanmar), reply in clear, natural Burmese."
+                "If the user writes in Burmese (Myanmar), reply in clear, natural Burmese. "
+                "If the user mixes Burmese and English, understand both and reply in natural Burmese by default, "
+                "keeping English technical terms only when useful. Do not be overly formal."
             )
 
             def render(system_content: str) -> str:
                 if not hasattr(self._tokenizer, "apply_chat_template"):
+                    if messages:
+                        lines = [f"{m.get('role','user').upper()}: {m.get('content','')}" for m in messages]
+                        return "\n\n".join(lines) + "\n\nASSISTANT:"
                     return prompt
-                messages = [
-                    {"role": "system", "content": system_content},
+                chat_messages = list(messages) if messages else [
                     {"role": "user", "content": prompt},
                 ]
+                # Ensure a single system message at front.
+                if not chat_messages or chat_messages[0].get("role") != "system":
+                    chat_messages = [{"role": "system", "content": system_content}] + chat_messages
+                else:
+                    chat_messages[0] = {"role": "system", "content": system_content}
                 return str(
                     self._tokenizer.apply_chat_template(
-                        messages,
+                        chat_messages,
                         tokenize=False,
                         add_generation_prompt=True,
                     )
@@ -136,13 +173,13 @@ class LLMClient:
                 # Release GPU evaluation cache so the next request starts clean.
                 mx.clear_cache()
 
-    def generate(self, prompt: str, system: str | None = None) -> LLMResult:
+    def generate(self, prompt: str, system: str | None = None, messages: list[dict[str, str]] | None = None) -> LLMResult:
         provider = (self.settings.model_provider or "ollama").lower()
         try:
             if provider == "ollama":
-                text = self._generate_ollama(prompt, system=system)
+                text = self._generate_ollama(prompt, system=system, messages=messages)
             elif provider == "mlx":
-                text = self._generate_mlx(prompt, system=system)
+                text = self._generate_mlx(prompt, system=system, messages=messages)
             else:
                 raise ValueError(f"Unsupported model_provider: {provider}")
             return LLMResult(text=text, model_id=self.settings.model_id)

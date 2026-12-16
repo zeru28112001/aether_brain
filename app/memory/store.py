@@ -111,6 +111,21 @@ class MemoryStore:
                 cur.execute("ALTER TABLE memory_items ADD COLUMN IF NOT EXISTS embedding JSONB")
             except Exception as e:
                 self.last_error = f"vector column unavailable: {type(e).__name__}: {e}"
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_messages_session_created ON chat_messages(session_id, created_at DESC)"
+            )
 
     @property
     def enabled(self) -> bool:
@@ -129,6 +144,79 @@ class MemoryStore:
             "embedding_dim": info.dim,
             "embedding_error": info.last_error,
         }
+
+    def add_message(self, session_id: str, role: str, content: str, metadata: Optional[dict[str, Any]] = None) -> Optional[str]:
+        session_id = (session_id or "").strip()
+        role = (role or "").strip() or "user"
+        content = (content or "").strip()
+        if not session_id or not content or not self.enabled:
+            return None
+        item_id = str(uuid4())
+        created_at = _utc_now_iso()
+        meta = metadata or {}
+        if self.backend == "memory":
+            self._items.append(
+                MemoryItem(
+                    id=item_id,
+                    kind="chat_message",
+                    content=content,
+                    metadata={"session_id": session_id, "role": role, **meta},
+                    created_at=created_at,
+                    source="chat",
+                )
+            )
+            return item_id
+        if self.backend == "postgres":
+            assert self._pg is not None
+            with self._pg.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_messages (id, session_id, role, content, metadata, created_at)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+                    """,
+                    (item_id, session_id, role, content, json.dumps(meta), created_at),
+                )
+            return item_id
+        return None
+
+    def get_recent_messages(self, session_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        session_id = (session_id or "").strip()
+        if not session_id or not self.enabled or limit <= 0:
+            return []
+        limit = max(1, min(limit, 50))
+        if self.backend == "memory":
+            rows = [
+                {
+                    "role": str(i.metadata.get("role", "user")),
+                    "content": i.content,
+                    "created_at": i.created_at,
+                }
+                for i in self._items
+                if i.kind == "chat_message" and i.metadata.get("session_id") == session_id
+            ]
+            rows.sort(key=lambda x: x["created_at"])
+            return rows[-limit:]
+        if self.backend == "postgres":
+            assert self._pg is not None
+            with self._pg.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT role, content, created_at
+                    FROM chat_messages
+                    WHERE session_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (session_id, limit),
+                )
+                rows = cur.fetchall()
+            out = [
+                {"role": str(r[0]), "content": str(r[1]), "created_at": str(r[2])}
+                for r in rows
+            ]
+            out.reverse()
+            return out
+        return []
 
     def _embed(self, text: str) -> list[float]:
         return self.embeddings.embed(text)
