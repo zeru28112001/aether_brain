@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -25,6 +26,8 @@ class Orchestrator:
     memory_top_k: int = 5
     tools: Optional[ToolRegistry] = None
     tool_context: dict[str, Any] = field(default_factory=dict)
+    # Last approval-blocked tool call per session, retried when user says "approved".
+    _pending_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def _detect_intent(self, message: str) -> str:
         text = message.lower()
@@ -43,6 +46,19 @@ class Orchestrator:
         return any(
             "\u1000" <= ch <= "\u109f" or "\ua9e0" <= ch <= "\ua9ff" or "\uaa60" <= ch <= "\uaa7f"
             for ch in text
+        )
+
+    @staticmethod
+    def _is_bare_approval(message: str) -> bool:
+        """True when the user is just approving a previously blocked tool call."""
+        text = " ".join(message.strip().lower().split())
+        if not text or len(text) > 40:
+            return False
+        return bool(
+            re.fullmatch(
+                r"(?:yes|ok|okay|sure|please|approved|approve|i approve|i confirm|confirmed|confirm|go ahead|do it|proceed|yes approved|yes confirmed|please do it|please proceed)[.! ]*",
+                text,
+            )
         )
 
     def _needs_memory(self, intent: str, message: str) -> tuple[bool, str]:
@@ -173,14 +189,140 @@ class Orchestrator:
                 raw_calls.append({"name": "tools.list", "arguments": {}})
             elif understanding.intent == "system" and any(k in text for k in ["status", "health", "model"]):
                 raw_calls.append({"name": "system.status", "arguments": {}})
+            else:
+                # Natural chat commands for MCP/local tools.
+                # Examples:
+                # - "run ubuntu ping"
+                # - "ubuntu uname"
+                # - "create folder on ubuntu ~/aether_test"
+                # - "mkdir on ubuntu ~/aether_test"
+                # - "run tool ubuntu.mkdir {\"path\":\"~/aether_test\"}"
+                msg = request.message.strip()
+                low = msg.lower()
+
+                m = re.search(r"\b(?:run\s+)?ubuntu[ ._-]*(?:ping|test)\b", low)
+                if m:
+                    raw_calls.append({"name": "ubuntu.ping", "arguments": {}})
+                else:
+                    m = re.search(r"\b(?:run\s+)?ubuntu[ ._-]*(?:uname|system info|info)\b", low)
+                    if m:
+                        raw_calls.append({"name": "ubuntu.uname", "arguments": {}})
+                    else:
+                        # Write/create file content
+                        write_m = re.search(
+                            r"\b(?:write|create|save|put)\s+(.+?)\s+(?:to|into|in)\s+(~?/[\w./_-]+|\w[\w./_-]*)\s+(?:on|in)\s+ubuntu\b",
+                            msg,
+                            flags=re.I,
+                        )
+                        if not write_m:
+                            write_m = re.search(
+                                r"\b(?:write|create|save|put)\s+(?:file\s+)?(.+?)\s+(?:to|into|in)\s+(~?/[\w./_-]+|\w[\w./_-]*)$",
+                                msg,
+                                flags=re.I,
+                            )
+                        if write_m and "ubuntu" in low:
+                            content = write_m.group(1).strip().strip('"\'`')
+                            path = write_m.group(2).strip().strip('"\'`')
+                            raw_calls.append({"name": "ubuntu.write", "arguments": {"path": path, "content": content, "append": False}})
+                        else:
+                            # List files/folders (including "ls for ubuntu")
+                            m = re.search(r"\b(?:list|show|ls)\s+(?:files?|folders?|dirs?|directory|contents)?\s*(?:in|at|of|for)?\s*(?:ubuntu)?\s*(.*)$", msg, flags=re.I)
+                            list_hit = bool(m and ("ubuntu" in low or "on ubuntu" in low or "in ubuntu" in low or "for ubuntu" in low))
+                            if list_hit:
+                                path = (m.group(1) or "~").strip().strip('"\'`')
+                                path = re.sub(r"\s+(?:on|in|for)\s+ubuntu\s*$", "", path, flags=re.I)
+                                path = re.sub(r"[\s.]+$", "", path) or "~"
+                                raw_calls.append({"name": "ubuntu.list", "arguments": {"path": path, "long": False}})
+                            else:
+                                # Delete file/folder
+                                m = re.search(r"\b(?:delete|remove|rm|erase)\s+(?:a\s+)?(?:file|folder|dir|directory)?\s*(?:on|in)?\s*ubuntu\s+(.+)$", msg, flags=re.I)
+                                if not m:
+                                    m = re.search(r"\bubuntu\s+(?:delete|remove|rm|erase)\s+(.+)$", msg, flags=re.I)
+                                if not m:
+                                    m = re.search(
+                                        r"\b(?:delete|remove|rm|erase)\s+(?:the\s+)?(?:file|folder|dir|directory)?\s*(.+?)\s+(?:on|in|from)\s+ubuntu\b",
+                                        msg,
+                                        flags=re.I,
+                                    )
+                                if m:
+                                    path = m.group(1).strip().strip('"\'`')
+                                    path = re.sub(r"\s+(?:on|in|from)\s+ubuntu\b.*$", "", path, flags=re.I)
+                                    path = re.sub(r"\b(?:approved|approve|confirmed|confirm)\b\s*$", "", path, flags=re.I)
+                                    path = re.sub(r"\s+(?:file|folder|dir|directory)\s*$", "", path, flags=re.I)
+                                    path = re.sub(r"^(?:the\s+)?(?:file|folder|dir|directory)\s+", "", path, flags=re.I)
+                                    path = re.sub(r"[\s.]+$", "", path)
+                                    if path and " " not in path:
+                                        raw_calls.append({"name": "ubuntu.delete", "arguments": {"path": path}})
+                                else:
+                                    # Install package
+                                    m = re.search(r"\b(?:install|apt install)\s+(?:package\s+)?(.+)$", msg, flags=re.I)
+                                    if m and "ubuntu" in low:
+                                        pkg = m.group(1).strip().strip('"\'`')
+                                        pkg = re.sub(r"\s+(?:on|in)\s+ubuntu\b.*$", "", pkg, flags=re.I)
+                                        pkg = re.sub(r"\b(?:approved|approve|confirmed|confirm)\b\s*$", "", pkg, flags=re.I)
+                                        pkg = re.sub(r"[\s.]+$", "", pkg)
+                                        if pkg:
+                                            raw_calls.append({"name": "ubuntu.install", "arguments": {"package": pkg}})
+                                    else:
+                                        # Create folder
+                                        m = re.search(
+                                            r"\b(?:create|make)\s+(?:a\s+)?(?:folder|dir|directory)(?:\s+named)?\s+(?:on|in)\s+ubuntu\s+(.+)$",
+                                            msg,
+                                            flags=re.I,
+                                        )
+                                        if not m:
+                                            m = re.search(
+                                                r"\bubuntu\s+(?:create|make|mkdir)\s+(?:a\s+)?(?:folder|dir|directory)?(?:\s+named)?\s+(.+)$",
+                                                msg,
+                                                flags=re.I,
+                                            )
+                                        if not m:
+                                            m = re.search(r"\b(?:mkdir|make dir)\s+(?:on\s+)?ubuntu\s+(.+)$", msg, flags=re.I)
+                                        if m:
+                                            path = m.group(1).strip().strip('"\'`')
+                                            path = re.sub(r"[\s.]+$", "", path)
+                                            if path:
+                                                raw_calls.append({"name": "ubuntu.mkdir", "arguments": {"path": path}})
+
+                # Generic explicit tool command: "run tool <name> <json args>"
+                if not raw_calls:
+                    m = re.search(r"^\s*(?:run\s+tool|tool)\s+([a-zA-Z0-9_.:-]+)\s*(.*)$", msg, flags=re.I | re.S)
+                    if m:
+                        name = m.group(1).strip()
+                        arg_text = (m.group(2) or "").strip()
+                        args: dict[str, Any] = {}
+                        if arg_text:
+                            try:
+                                parsed = json.loads(arg_text)
+                                if isinstance(parsed, dict):
+                                    args = parsed
+                            except Exception:
+                                # simple key=value fallback (path=...)
+                                kv = {}
+                                for part in re.split(r"\s+", arg_text):
+                                    if "=" in part:
+                                        k,v = part.split("=",1)
+                                        if k:
+                                            kv[k] = v
+                                if kv:
+                                    args = kv
+                                else:
+                                    args = {"input": arg_text}
+                        raw_calls.append({"name": name, "arguments": args})
 
         approved_all = bool(metadata.get("approved", False))
         approved_names = set(metadata.get("approved_tools") or [])
+        # Chat approval phrase: "approved", "i approve", "yes approved", "confirm".
+        chat_approved = bool(
+            re.search(
+                r"\b(?:approved|approve|confirmed|confirm)\b", request.message, flags=re.I
+            )
+        )
         calls: list[dict[str, Any]] = []
         for call in raw_calls:
             name = call["name"]
             spec = self.tools.get_spec(name) if self.tools else None
-            approved = approved_all or name in approved_names
+            approved = approved_all or chat_approved or name in approved_names
             calls.append(
                 {
                     "name": name,
@@ -341,11 +483,12 @@ class Orchestrator:
             facts.append("Known facts: " + "; ".join(h.content.strip() for h in memory_hits[:5]))
         if tool_results:
             facts.append(
-                "Verified results: "
+                "Verified results (already executed): "
                 + "; ".join(
                     f"{r.tool}: {r.output if r.ok else r.error}" for r in tool_results[:5]
                 )
             )
+            facts.append("If a tool succeeded, say the action is done. Never say you cannot do it or tell the user to run it manually.")
         fact_block = ("\n" + "\n".join(facts)) if facts else ""
         return (
             "You are AETHER, a local-first AI assistant. Reply in clear, natural Burmese only. "
@@ -486,9 +629,16 @@ class Orchestrator:
         if memory_hits:
             facts.append("Known facts from memory: " + "; ".join(h.content.strip() for h in memory_hits[:5]))
         if tool_results:
+            tool_lines = [f"{r.tool}: {r.output if r.ok else r.error}" for r in tool_results[:5]]
             facts.append(
-                "Verified tool results: "
-                + "; ".join(f"{r.tool}: {r.output if r.ok else r.error}" for r in tool_results[:5])
+                "TOOL RESULTS (authoritative - these actions already happened): "
+                + "; ".join(tool_lines)
+            )
+            facts.append(
+                "If a tool result is ok, state plainly that the action was completed. "
+                "Never say you cannot do the action, never say it is only a suggestion, and never tell the user to run the command manually. "
+                "Do not claim an action was done if the tool result is not ok. "
+                "Ignore earlier assistant messages that said 'I cannot execute system commands' if a tool result shows the action succeeded; the tool result is authoritative."
             )
         fact_block = ("\n" + "\n".join(facts)) if facts else ""
         return (
@@ -508,7 +658,28 @@ class Orchestrator:
         plan = self._build_plan(understanding)
         memory_hits, memory_warnings = self._retrieve_memory(request, understanding)
 
-        tool_calls = self._tool_calls(request, understanding)
+        # A bare "approved" reply re-runs the last blocked call for this session.
+        session_key = request.session_id or ""
+        pending = self._pending_approvals.get(session_key) if self._is_bare_approval(request.message) else None
+        retried_approval = False
+        if pending:
+            tool_calls = [
+                {
+                    "name": c["name"],
+                    "arguments": c["arguments"],
+                    "approved": True,
+                    "requires_approval": bool(c.get("requires_approval", True)),
+                }
+                for c in pending.get("calls", [])
+                if c.get("name")
+            ]
+            retried_approval = bool(tool_calls)
+            self._pending_approvals.pop(session_key, None)
+        else:
+            # A new command supersedes any older pending approval.
+            self._pending_approvals.pop(session_key, None)
+            tool_calls = self._tool_calls(request, understanding)
+
         plan = self._attach_tool_steps(plan, tool_calls)
         tool_results = self._execute_tool_calls(tool_calls)
         self._update_tool_steps(plan, tool_results)
@@ -526,6 +697,43 @@ class Orchestrator:
             system_prompt = self._build_system_prompt(memory_hits, tool_results)
             messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": request.message}]
             llm_result = self.llm.generate(request.message, system=system_prompt, messages=messages)
+
+        # Deterministic reply for approval-blocked tool calls (avoids hallucinated success).
+        approval_blocked = [r for r in tool_results if (not r.ok and "approval required" in (r.error or "").lower())]
+        if approval_blocked:
+            blocked_calls = [
+                call
+                for call, result in zip(tool_calls, tool_results)
+                if not result.ok and "approval required" in (result.error or "").lower()
+            ]
+            self._pending_approvals[session_key] = {
+                "calls": blocked_calls,
+                "message": request.message.strip(),
+            }
+        if approval_blocked and not any(r.ok for r in tool_results):
+            names = ", ".join(r.tool for r in approval_blocked)
+            llm_result.text = (
+                f"Approval required: {names}. "
+                f"I did not run it. Just reply 'approved' and I will run it, "
+                f"or re-send the command with 'approved' at the end "
+                f"(example: '{request.message.strip()} approved')."
+            )
+        elif retried_approval and tool_results and all(r.ok for r in tool_results):
+            parts: list[str] = []
+            for call, result in zip(tool_calls, tool_results):
+                detail = ""
+                args = call.get("arguments") or {}
+                if isinstance(result.output, dict):
+                    detail = str(
+                        result.output.get("path")
+                        or result.output.get("target")
+                        or result.output.get("package")
+                        or ""
+                    )
+                if not detail:
+                    detail = str(args.get("path") or args.get("target") or args.get("package") or "")
+                parts.append(f"{result.tool}" + (f" ({detail})" if detail else ""))
+            llm_result.text = "Approved and done: " + ", ".join(parts) + "."
 
         verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
         self._remember_interaction(request, llm_result.text, understanding)

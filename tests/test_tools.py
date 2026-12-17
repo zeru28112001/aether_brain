@@ -76,7 +76,10 @@ def test_chat_executes_status_tool_and_feeds_prompt() -> None:
 
 
 def test_tool_endpoints() -> None:
-    routes._tools.mcp = MCPWorkerClient()
+    from app.tools.registry import ToolRegistry
+    routes._mcp = MCPWorkerClient(base_url="")
+    routes._tools = ToolRegistry(mcp=routes._mcp)
+    routes._orchestrator.tools = routes._tools
     client = TestClient(app)
 
     status = client.get("/mcp/status").json()
