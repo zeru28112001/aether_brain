@@ -61,6 +61,87 @@ class Orchestrator:
             )
         )
 
+    _FILE_PATH_RE = r"(?:~?/[\w./_-]+|\b[\w-]+(?:\.[\w-]+)+\b)"
+
+    @classmethod
+    def _parse_file_write(cls, msg: str) -> Optional[dict[str, Any]]:
+        """Resolve a natural 'create/write file' request into ubuntu.write arguments."""
+        path = ""
+        content = ""
+        m = re.search(
+            rf"\b(?:create|make|new|add)\s+(?:a\s+)?file\s+(?:that\s+|called\s+|named\s+)?({cls._FILE_PATH_RE})\s*(?:and\s+)?(?:write|put|add|say|with|containing|that\s+says|says)\s+(.+?)(?:\s+(?:in|to|into)\s+(?:that|this|the)\s+file)?\s*$",
+            msg,
+            flags=re.I,
+        )
+        if m:
+            path, content = m.group(1), m.group(2)
+        else:
+            m = re.search(
+                rf"\b(?:write|save|put)\s+(.+?)\s+(?:to|into|in)\s+({cls._FILE_PATH_RE})(?:\s+(?:on|in)\s+ubuntu)?\s*$",
+                msg,
+                flags=re.I,
+            )
+            if m:
+                content, path = m.group(1), m.group(2)
+            else:
+                m = re.search(
+                    rf"\b(?:create|make|new)\s+(?:a\s+)?file\s+(?:called\s+|named\s+)?({cls._FILE_PATH_RE})\s+with\s+(.+?)\s*$",
+                    msg,
+                    flags=re.I,
+                )
+                if m:
+                    path, content = m.group(1), m.group(2)
+                else:
+                    m = re.search(rf"\b(?:save|write)\s+(.+?)\s+as\s+({cls._FILE_PATH_RE})\s*$", msg, flags=re.I)
+                    if m:
+                        content, path = m.group(1), m.group(2)
+                    else:
+                        m = re.search(
+                            rf"\b(?:create|make|new)\s+(?:an?\s+)?file\s+(?:called\s+|named\s+|that\s+)?({cls._FILE_PATH_RE})\s*$",
+                            msg,
+                            flags=re.I,
+                        )
+                        if not m:
+                            return None
+                        path, content = m.group(1), ""
+        path = path.strip().strip('"\'`')
+        if path and not path.startswith(("~", "/")):
+            path = "~/" + path
+        content = content.strip().strip('"\'`')
+        content = re.sub(r"\s+(?:in|to|into)\s+(?:that|this|the)\s+file\s*$", "", content, flags=re.I)
+        content = re.sub(r"\s+(?:in|to|into)\s+it\s*$", "", content, flags=re.I)
+        return {"path": path, "content": content, "append": False}
+
+    @staticmethod
+    def _looks_like_file_action(message: str) -> bool:
+        """Detect an unfulfilled file action so we never fake success."""
+        text = message.strip().lower()
+        if not text or "?" in text:
+            return False
+        has_action = any(
+            k in text
+            for k in ["create", "make", "write", "save", "delete", "remove", "install", "list files", "ls "]
+        )
+        has_target = bool(re.search(Orchestrator._FILE_PATH_RE, text))
+        return has_action and has_target
+
+    @staticmethod
+    def _action_success_reply(tool_results: list[ToolExecution]) -> str:
+        parts: list[str] = []
+        for result in tool_results:
+            if not result.ok:
+                continue
+            detail = ""
+            if isinstance(result.output, dict):
+                detail = str(
+                    result.output.get("path")
+                    or result.output.get("target")
+                    or result.output.get("package")
+                    or ""
+                )
+            parts.append(f"{result.tool}" + (f" ({detail})" if detail else ""))
+        return "Done: " + ", ".join(parts) + "." if parts else "Done."
+
     def _needs_memory(self, intent: str, message: str) -> tuple[bool, str]:
         text = message.lower()
         memory_markers = [
@@ -208,22 +289,10 @@ class Orchestrator:
                     if m:
                         raw_calls.append({"name": "ubuntu.uname", "arguments": {}})
                     else:
-                        # Write/create file content
-                        write_m = re.search(
-                            r"\b(?:write|create|save|put)\s+(.+?)\s+(?:to|into|in)\s+(~?/[\w./_-]+|\w[\w./_-]*)\s+(?:on|in)\s+ubuntu\b",
-                            msg,
-                            flags=re.I,
-                        )
-                        if not write_m:
-                            write_m = re.search(
-                                r"\b(?:write|create|save|put)\s+(?:file\s+)?(.+?)\s+(?:to|into|in)\s+(~?/[\w./_-]+|\w[\w./_-]*)$",
-                                msg,
-                                flags=re.I,
-                            )
-                        if write_m and "ubuntu" in low:
-                            content = write_m.group(1).strip().strip('"\'`')
-                            path = write_m.group(2).strip().strip('"\'`')
-                            raw_calls.append({"name": "ubuntu.write", "arguments": {"path": path, "content": content, "append": False}})
+                        # Write/create file content (Ubuntu worker is the default file target).
+                        write_args = self._parse_file_write(msg)
+                        if write_args:
+                            raw_calls.append({"name": "ubuntu.write", "arguments": write_args})
                         else:
                             # List files/folders (including "ls for ubuntu")
                             m = re.search(r"\b(?:list|show|ls)\s+(?:files?|folders?|dirs?|directory|contents)?\s*(?:in|at|of|for)?\s*(?:ubuntu)?\s*(.*)$", msg, flags=re.I)
@@ -734,6 +803,26 @@ class Orchestrator:
                     detail = str(args.get("path") or args.get("target") or args.get("package") or "")
                 parts.append(f"{result.tool}" + (f" ({detail})" if detail else ""))
             llm_result.text = "Approved and done: " + ", ".join(parts) + "."
+        elif not tool_calls and not retried_approval and self._looks_like_file_action(request.message):
+            llm_result.text = (
+                "I did not execute that action because I could not resolve a tool from the request. "
+                "Try: 'write hello world to ~/note.txt on ubuntu' or 'create file note.txt with hello world'."
+            )
+        elif any(r.ok for r in tool_results):
+            low_reply = llm_result.text.lower()
+            if any(
+                marker in low_reply
+                for marker in [
+                    "cannot execute",
+                    "can't execute",
+                    "cannot directly",
+                    "i cannot",
+                    "run this in your terminal",
+                    "run the command manually",
+                    "manually",
+                ]
+            ):
+                llm_result.text = self._action_success_reply(tool_results)
 
         verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
         self._remember_interaction(request, llm_result.text, understanding)
