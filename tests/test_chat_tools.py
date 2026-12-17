@@ -79,6 +79,48 @@ def test_file_read_parser(message: str, path: str) -> None:
     assert Orchestrator._parse_file_read(message) == path
 
 
+@pytest.mark.parametrize(
+    ("message", "path", "explicit"),
+    [
+        ("add hello world to note.txt", "~/note.txt", "hello world"),
+        ("add please on note.txt", "~/note.txt", None),
+        ("add one random poem to note.txt", "~/note.txt", None),
+    ],
+)
+def test_file_append_parser(message: str, path: str, explicit: str | None) -> None:
+    parsed = Orchestrator._parse_file_append(message, "~/note.txt")
+    assert parsed is not None
+    assert parsed["path"] == path
+    assert parsed["append"] is True
+    if explicit is None:
+        assert "Raduam" in parsed["content"]
+    else:
+        assert parsed["content"] == explicit
+
+
+def test_chat_appends_poem_from_context() -> None:
+    orch = make_orchestrator("I cannot modify files")
+    sid = "append-session"
+    orch._last_file[sid] = "~/note.txt"
+    res = orch.handle_chat(
+        ChatRequest(
+            message="can you add more i want to add more paragraph can you add one raduam poeam please",
+            session_id=sid,
+        )
+    )
+    assert [r.tool for r in res.tool_results] == ["ubuntu.write"]
+    assert res.tool_results[0].ok is True
+    assert orch.tools.calls[0][0] == "ubuntu.read"
+    assert orch.tools.calls[0][1]["path"] == "~/note.txt"
+    write_call = orch.tools.calls[-1]
+    assert write_call[0] == "ubuntu.write"
+    assert write_call[1]["path"] == "~/note.txt"
+    assert write_call[1]["append"] is False
+    assert write_call[1]["content"].startswith("hello world\nnew line\n")
+    assert "Raduam" in write_call[1]["content"]
+    assert res.reply.startswith("Added to")
+
+
 def test_chat_read_reports_verified_content_not_history() -> None:
     orch = make_orchestrator("The file contains only hello world")
     res = orch.handle_chat(

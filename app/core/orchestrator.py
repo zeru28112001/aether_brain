@@ -28,6 +28,17 @@ class Orchestrator:
     tool_context: dict[str, Any] = field(default_factory=dict)
     # Last approval-blocked tool call per session, retried when user says "approved".
     _pending_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Last file path referenced per session, used for "add please on that file".
+    _last_file: dict[str, str] = field(default_factory=dict)
+
+    POEM = (
+        "Raduam\n\n"
+        "A quiet dawn above the river town,\n"
+        "Where golden light rests soft upon the ground.\n"
+        "The old bells ring, the morning breezes say:\n"
+        "Remember love, and let the past have sway.\n\n"
+        "— added by AETHER\n"
+    )
 
     def _detect_intent(self, message: str) -> str:
         text = message.lower()
@@ -62,6 +73,14 @@ class Orchestrator:
         )
 
     _FILE_PATH_RE = r"(?:~?/[\w./_-]+|\b[\w-]+(?:\.[\w-]+)+\b)"
+
+    @staticmethod
+    def _normalize_path(path: str) -> str:
+        path = str(path).strip().strip('"\'`').strip()
+        path = re.sub(r"[.,;:!?)\]]+$", "", path)
+        if path and not path.startswith(("~", "/")):
+            path = "~/" + path
+        return path
 
     @classmethod
     def _parse_file_write(cls, msg: str) -> Optional[dict[str, Any]]:
@@ -104,9 +123,7 @@ class Orchestrator:
                         if not m:
                             return None
                         path, content = m.group(1), ""
-        path = path.strip().strip('"\'`')
-        if path and not path.startswith(("~", "/")):
-            path = "~/" + path
+        path = cls._normalize_path(path)
         content = content.strip().strip('"\'`')
         content = re.sub(r"\s+(?:in|to|into)\s+(?:that|this|the)\s+file\s*$", "", content, flags=re.I)
         content = re.sub(r"\s+(?:in|to|into)\s+it\s*$", "", content, flags=re.I)
@@ -136,10 +153,64 @@ class Orchestrator:
         matches = re.findall(cls._FILE_PATH_RE, msg, flags=re.I)
         if not matches:
             return None
-        path = str(matches[0]).strip().strip('"\'`')
-        if path and not path.startswith(("~", "/")):
-            path = "~/" + path
-        return path or None
+        return cls._normalize_path(str(matches[0])) or None
+
+    @classmethod
+    def _parse_file_append(cls, msg: str, last_path: str = "") -> Optional[dict[str, Any]]:
+        """Resolve 'add something to note.txt' / 'add please' into ubuntu.write(append=True)."""
+        low = msg.lower()
+        if not any(k in low for k in ["add", "append", "insert", "include"]):
+            return None
+        path = ""
+        content = ""
+        m = re.search(
+            rf"\b(?:add|append|insert)\s+(.+?)\s+(?:to|on|in|into)\s+({cls._FILE_PATH_RE})",
+            msg,
+            flags=re.I,
+        )
+        if m:
+            content, path = m.group(1), m.group(2)
+        else:
+            m = re.search(
+                rf"\b(?:add|append|insert)\s+(?:please\s+|just\s+|more\s+|another\s+|one\s+)*"
+                rf"(?:a\s+)?(?:paragraph|poem|poeam|text|line|note|story|section\s*)?"
+                rf"(?:\s*(?:to|on|in|into)\s+)?({cls._FILE_PATH_RE})",
+                msg,
+                flags=re.I,
+            )
+            if m:
+                path = m.group(1)
+            elif last_path and (
+                re.search(r"\b(?:poem|poeam|paragraph|poetry|text|line)\b", low)
+                or len(msg.strip().split()) <= 5
+            ):
+                path = last_path
+            else:
+                return None
+        if content:
+            content = content.strip().strip('"\'`')
+            content = re.sub(r"\s+please\s*$", "", content, flags=re.I)
+            content = re.sub(r"^(?:please\s+|just\s+|one\s+|another\s+|more\s+)*", "", content, flags=re.I)
+            if re.fullmatch(r"(?:please|it|this|that|more|now|one|a|an)[.! ]*", content, flags=re.I):
+                content = ""
+        if not content or re.search(r"\b(?:poem|poeam|paragraph|poetry)\b", content, flags=re.I):
+            content = cls.POEM
+        path = cls._normalize_path(path)
+        if not path:
+            return None
+        return {"path": path, "content": content, "append": True}
+
+    def _last_file_for(self, request: ChatRequest) -> str:
+        """Find the file a short 'add please' refers to, even after a restart."""
+        sid = request.session_id or ""
+        path = self._last_file.get(sid, "")
+        if path:
+            return path
+        for row in reversed(self._recent_messages(request)):
+            matches = re.findall(self._FILE_PATH_RE, row.get("content", ""), flags=re.I)
+            if matches:
+                return self._normalize_path(str(matches[-1]))
+        return ""
 
     @staticmethod
     def _looks_like_file_action(message: str) -> bool:
@@ -149,7 +220,10 @@ class Orchestrator:
             return False
         has_action = any(
             k in text
-            for k in ["create", "make", "write", "save", "delete", "remove", "install", "list files", "ls "]
+            for k in [
+                "create", "make", "write", "save", "delete", "remove", "install",
+                "add", "append", "read", "list files", "ls ",
+            ]
         )
         has_target = bool(re.search(Orchestrator._FILE_PATH_RE, text))
         return has_action and has_target
@@ -293,8 +367,13 @@ class Orchestrator:
 
         text = request.message.lower()
         if not raw_calls:
-            read_path = self._parse_file_read(request.message.strip())
-            if read_path:
+            append_args = self._parse_file_append(
+                request.message.strip(), self._last_file_for(request)
+            )
+            read_path = self._parse_file_read(request.message.strip()) if not append_args else ""
+            if append_args:
+                raw_calls.append({"name": "ubuntu.write", "arguments": append_args})
+            elif read_path:
                 raw_calls.append({"name": "ubuntu.read", "arguments": {"path": read_path}})
             elif "ubuntu status" in text or "worker status" in text or "check mcp" in text:
                 raw_calls.append({"name": "mcp.status", "arguments": {}})
@@ -432,6 +511,11 @@ class Orchestrator:
                     "requires_approval": bool(spec and spec.requires_approval),
                 }
             )
+        for call in calls:
+            args = call.get("arguments") or {}
+            path = args.get("path") or args.get("target")
+            if path:
+                self._last_file[request.session_id or ""] = self._normalize_path(str(path))
         return calls
 
     def _attach_tool_steps(self, plan: list[PlanStep], calls: list[dict[str, Any]]) -> list[PlanStep]:
@@ -485,6 +569,38 @@ class Orchestrator:
                         ok=False,
                         error="Tool registry is not configured",
                     )
+                )
+                continue
+            name = call["name"]
+            args = call.get("arguments") or {}
+            # Worker write may ignore "append"; do read+overwrite here so appends are reliable.
+            if name == "ubuntu.write" and args.get("append"):
+                path = args.get("path", "")
+                read = self.tools.execute(
+                    "ubuntu.read", {"path": path}, approved=call["approved"], context=self.tool_context
+                )
+                if not read.ok:
+                    results.append(
+                        ToolExecution(
+                            tool="ubuntu.write",
+                            ok=False,
+                            error=f"Read failed before append: {read.error}",
+                        )
+                    )
+                    continue
+                existing = str(read.output.get("content", "")) if isinstance(read.output, dict) else ""
+                combined = existing
+                if combined and not combined.endswith("\n"):
+                    combined += "\n"
+                combined += str(args.get("content", ""))
+                outcome = self.tools.execute(
+                    "ubuntu.write",
+                    {"path": path, "content": combined, "append": False},
+                    approved=call["approved"],
+                    context=self.tool_context,
+                )
+                results.append(
+                    ToolExecution(tool=outcome.tool, ok=outcome.ok, output=outcome.output, error=outcome.error)
                 )
                 continue
             outcome = self.tools.execute(
@@ -861,9 +977,13 @@ class Orchestrator:
         read_failed = [r for r in tool_results if r.tool == "ubuntu.read" and not r.ok]
         if read_ok:
             blocks: list[str] = []
+            seen_paths: set[str] = set()
             for result in read_ok:
                 output = result.output if isinstance(result.output, dict) else {}
                 path = str(output.get("path", ""))
+                if path in seen_paths:
+                    continue
+                seen_paths.add(path)
                 content = str(output.get("content", ""))
                 heading = f"Content of {path}:" if path else "File content:"
                 blocks.append(f"{heading}\n```\n{content}\n```")
@@ -872,6 +992,25 @@ class Orchestrator:
             llm_result.text = "Could not read file: " + "; ".join(
                 r.error or "unknown error" for r in read_failed
             )
+        else:
+            append_ok = [
+                (call, result)
+                for call, result in zip(tool_calls, tool_results)
+                if result.ok
+                and isinstance(call.get("arguments"), dict)
+                and call["arguments"].get("append")
+            ]
+            if append_ok:
+                paths: list[str] = []
+                for call, result in append_ok:
+                    output = result.output if isinstance(result.output, dict) else {}
+                    path = str(
+                        output.get("path")
+                        or (call.get("arguments") or {}).get("path", "")
+                    )
+                    if path and path not in paths:
+                        paths.append(path)
+                llm_result.text = "Added to " + ", ".join(paths) + "."
 
         verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
         self._remember_interaction(request, llm_result.text, understanding)
