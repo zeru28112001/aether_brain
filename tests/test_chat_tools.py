@@ -36,6 +36,12 @@ class FakeTools:
 
     def execute(self, name, arguments=None, approved=False, context=None):
         self.calls.append((name, arguments or {}, approved))
+        if name == "ubuntu.read":
+            return ToolResult(
+                ok=True,
+                tool=name,
+                output={"path": (arguments or {}).get("path", ""), "content": "hello world\nnew line"},
+            )
         if name == "ubuntu.delete" and not approved:
             return ToolResult(ok=False, tool=name, error="Approval required before executing this tool")
         return ToolResult(ok=True, tool=name, output={"path": (arguments or {}).get("path", "")})
@@ -57,6 +63,34 @@ def make_orchestrator(text: str = "I cannot do that directly") -> Orchestrator:
 def test_file_write_parser(message: str, path: str, content: str) -> None:
     parsed = Orchestrator._parse_file_write(message)
     assert parsed == {"path": path, "content": content, "append": False}
+
+
+@pytest.mark.parametrize(
+    ("message", "path"),
+    [
+        ("can you read file that note.txt can you tell me what inside of that file", "~/note.txt"),
+        ("read note.txt", "~/note.txt"),
+        ("read file ~/note.txt on ubuntu", "~/note.txt"),
+        ("what is inside note.txt?", "~/note.txt"),
+        ("cat ~/note.txt", "~/note.txt"),
+    ],
+)
+def test_file_read_parser(message: str, path: str) -> None:
+    assert Orchestrator._parse_file_read(message) == path
+
+
+def test_chat_read_reports_verified_content_not_history() -> None:
+    orch = make_orchestrator("The file contains only hello world")
+    res = orch.handle_chat(
+        ChatRequest(
+            message="can you read file that note.txt can you tell me what inside of that file",
+            session_id="read-session",
+        )
+    )
+    assert [r.tool for r in res.tool_results] == ["ubuntu.read"]
+    assert res.reply.startswith("Content of")
+    assert "hello world\nnew line" in res.reply
+    assert "only hello world" not in res.reply
 
 
 def test_chat_executes_file_write_without_ubuntu_keyword() -> None:

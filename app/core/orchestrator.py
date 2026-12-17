@@ -112,6 +112,35 @@ class Orchestrator:
         content = re.sub(r"\s+(?:in|to|into)\s+it\s*$", "", content, flags=re.I)
         return {"path": path, "content": content, "append": False}
 
+    @classmethod
+    def _parse_file_read(cls, msg: str) -> Optional[str]:
+        """Resolve 'read note.txt' / 'what is inside that file' to a path."""
+        low = msg.lower()
+        read_intent = any(
+            k in low
+            for k in [
+                "read",
+                "inside",
+                "contents of",
+                "content of",
+                "show me",
+                "display",
+                "cat ",
+                "open file",
+                "what's in",
+                "what is in",
+            ]
+        )
+        if not read_intent:
+            return None
+        matches = re.findall(cls._FILE_PATH_RE, msg, flags=re.I)
+        if not matches:
+            return None
+        path = str(matches[0]).strip().strip('"\'`')
+        if path and not path.startswith(("~", "/")):
+            path = "~/" + path
+        return path or None
+
     @staticmethod
     def _looks_like_file_action(message: str) -> bool:
         """Detect an unfulfilled file action so we never fake success."""
@@ -264,7 +293,10 @@ class Orchestrator:
 
         text = request.message.lower()
         if not raw_calls:
-            if "ubuntu status" in text or "worker status" in text or "check mcp" in text:
+            read_path = self._parse_file_read(request.message.strip())
+            if read_path:
+                raw_calls.append({"name": "ubuntu.read", "arguments": {"path": read_path}})
+            elif "ubuntu status" in text or "worker status" in text or "check mcp" in text:
                 raw_calls.append({"name": "mcp.status", "arguments": {}})
             elif "list tools" in text or "available tools" in text or "what tools" in text:
                 raw_calls.append({"name": "tools.list", "arguments": {}})
@@ -823,6 +855,23 @@ class Orchestrator:
                 ]
             ):
                 llm_result.text = self._action_success_reply(tool_results)
+
+        # File reads must report the verified file contents, never chat-history guesses.
+        read_ok = [r for r in tool_results if r.tool == "ubuntu.read" and r.ok]
+        read_failed = [r for r in tool_results if r.tool == "ubuntu.read" and not r.ok]
+        if read_ok:
+            blocks: list[str] = []
+            for result in read_ok:
+                output = result.output if isinstance(result.output, dict) else {}
+                path = str(output.get("path", ""))
+                content = str(output.get("content", ""))
+                heading = f"Content of {path}:" if path else "File content:"
+                blocks.append(f"{heading}\n```\n{content}\n```")
+            llm_result.text = "\n\n".join(blocks)
+        elif read_failed:
+            llm_result.text = "Could not read file: " + "; ".join(
+                r.error or "unknown error" for r in read_failed
+            )
 
         verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
         self._remember_interaction(request, llm_result.text, understanding)
