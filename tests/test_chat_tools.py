@@ -44,6 +44,12 @@ class FakeTools:
             )
         if name == "ubuntu.delete" and not approved:
             return ToolResult(ok=False, tool=name, error="Approval required before executing this tool")
+        if name == "ubuntu.exec" and "invalid" in str((arguments or {}).get("command", "")):
+            return ToolResult(
+                ok=True,
+                tool=name,
+                output={"stdout": "", "stderr": "sh: invalid: not found", "returncode": 127},
+            )
         return ToolResult(ok=True, tool=name, output={"path": (arguments or {}).get("path", "")})
 
 
@@ -143,6 +149,47 @@ def test_exec_command_parser_requires_approval_for_unsafe() -> None:
     assert call is not None
     assert call["arguments"]["command"] == "reboot"
     assert call["approved"] is False
+
+
+def test_browser_type_request_parses() -> None:
+    wf = Orchestrator._parse_browser_type_request(
+        "type on chatgpt on ubuntu -> types of people and search"
+    )
+    assert wf is not None
+    assert wf["kind"] == "browser_type"
+    assert wf["site"] == "chatgpt"
+    assert wf["query"] == "types of people"
+    assert wf["url"] == "https://chatgpt.com/"
+
+
+def test_browser_type_request_asks_before_acting() -> None:
+    orch = make_orchestrator("I will type it")
+    sid = "browser-type-session"
+    r1 = orch.handle_chat(
+        ChatRequest(message="type on chatgpt on ubuntu -> types of people and search", session_id=sid)
+    )
+    assert r1.tool_results == []
+    assert "Do you want me to open Chatgpt" in r1.reply
+    assert "yes" in r1.reply.lower()
+
+    r2 = orch.handle_chat(ChatRequest(message="yes", session_id=sid))
+    assert [r.tool for r in r2.tool_results] == ["ubuntu.exec"]
+    assert r2.reply.startswith("Opened https://chatgpt.com/ on Ubuntu.")
+    assert "I did not type into the page" in r2.reply
+
+
+def test_failed_exec_is_not_reported_as_success() -> None:
+    orch = make_orchestrator("Ran the command successfully")
+    res = orch.handle_chat(ChatRequest(message="run invalid on ubuntu approved", session_id="exec-fail"))
+    assert res.reply.startswith("Command failed (exit 127)")
+    assert "I did not complete that action" in res.reply
+
+
+def test_bare_approval_without_pending_does_not_hallucinate() -> None:
+    orch = make_orchestrator("I cannot do anything")
+    res = orch.handle_chat(ChatRequest(message="approved", session_id="no-pending"))
+    assert res.tool_results == []
+    assert res.reply.startswith("There is nothing waiting for approval.")
 
 
 def test_messenger_workflow_asks_scope_then_opens_on_done() -> None:

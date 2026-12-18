@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from urllib.parse import quote
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Optional
 
@@ -382,6 +383,98 @@ class Orchestrator:
             f"- 'done' (if already logged in) and I will open Messenger\n"
             "- or tell me: 'read unread from <name>' / 'read last 10 from <name>'"
         )
+
+    SITE_URLS: ClassVar[dict[str, str]] = {
+        "chatgpt": "https://chatgpt.com/",
+        "messenger": "https://www.messenger.com/",
+        "google": "https://www.google.com/",
+        "github": "https://github.com/",
+        "youtube": "https://www.youtube.com/",
+        "gmail": "https://mail.google.com/",
+        "whatsapp": "https://web.whatsapp.com/",
+    }
+
+    @classmethod
+    def _find_site(cls, text: str) -> str:
+        low = text.lower()
+        for key in sorted(cls.SITE_URLS, key=len, reverse=True):
+            if re.search(rf"\b{re.escape(key)}\b", low):
+                return key
+        m = re.search(r"\b(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)\b", low)
+        if m:
+            return m.group(1)
+        return ""
+
+    @classmethod
+    def _site_url(cls, site: str, query: str = "") -> str:
+        key = site.lower().strip()
+        url = cls.SITE_URLS.get(key)
+        if not url and "." in key:
+            url = "https://" + key
+        if not url:
+            url = "https://www.google.com/"
+        if key == "google" and query:
+            return "https://www.google.com/search?q=" + quote(query)
+        return url
+
+    @staticmethod
+    def _clean_browser_query(text: str) -> str:
+        q = str(text or "").strip().strip('"`\'').strip()
+        q = re.sub(r"^(?:type|search|for|to|please)\s+", "", q, flags=re.I)
+        q = re.sub(r"\s+(?:on|in)\s+[a-z0-9.-]+\s*(?:on\s+ubuntu)?", "", q, flags=re.I)
+        q = re.sub(r"\s+(?:and\s+)?search\s*$", "", q, flags=re.I)
+        q = re.sub(r"\s+on\s+ubuntu\s*$", "", q, flags=re.I)
+        q = re.sub(r"\s+please\s*$", "", q, flags=re.I)
+        return q.strip(" .,:;!?->")
+
+    @classmethod
+    def _parse_browser_type_request(cls, msg: str) -> Optional[dict[str, Any]]:
+        """Detect 'type X on chatgpt and search' but only ask, never run a bad shell command."""
+        text = msg.strip()
+        low = text.lower()
+        if not any(k in low for k in ["type", "search"]):
+            return None
+        site = ""
+        query = ""
+        if "->" in text:
+            left, right = text.split("->", 1)
+            site = cls._find_site(left) or cls._find_site(right)
+            query = right
+        else:
+            m = re.search(r"\btype\s+(.+?)\s+(?:on|in)\s+([a-z0-9.-]+)", text, flags=re.I)
+            if m:
+                query, site = m.group(1), m.group(2)
+            else:
+                m = re.search(r"\bsearch\s+(.+?)\s+(?:on|in)\s+([a-z0-9.-]+)", text, flags=re.I)
+                if m:
+                    query, site = m.group(1), m.group(2)
+                else:
+                    m = re.search(r"\btype\s+on\s+([a-z0-9.-]+)\s*->?\s*(.+)", text, flags=re.I)
+                    if m:
+                        site, query = m.group(1), m.group(2)
+        if not site:
+            site = cls._find_site(text)
+        query = cls._clean_browser_query(query)
+        if not site or not query:
+            return None
+        return {
+            "kind": "browser_type",
+            "site": site,
+            "query": query,
+            "url": cls._site_url(site, query),
+            "needs_confirm": True,
+        }
+
+    @staticmethod
+    def _browser_type_question(workflow: dict[str, Any]) -> str:
+        site = str(workflow.get("site", "site"))
+        query = str(workflow.get("query", ""))
+        return (
+            f"Do you want me to open {site.capitalize()} on Ubuntu and search for \"{query}\" there?\n"
+            "I can open the page, but typing into a website needs browser automation "
+            "(xdotool is not installed on Ubuntu). Reply 'yes' to open it, or tell me the exact text."
+        )
+
     def _last_file_for(self, request: ChatRequest) -> str:
         """Find the file a short 'add please' refers to, even after a restart."""
         sid = request.session_id or ""
@@ -1092,14 +1185,23 @@ class Orchestrator:
             # A new command supersedes any older pending approval.
             self._pending_approvals.pop(session_key, None)
             workflow = self._pending_workflows.get(session_key)
-            if workflow and self._is_bare_continue(request.message):
+            if workflow and (self._is_bare_continue(request.message) or self._is_bare_approval(request.message)):
                 wf = self._pending_workflows.pop(session_key, None) or {}
-                py = r'''
+                if wf.get("kind") == "browser_type":
+                    url = str(wf.get("url", "https://www.google.com/"))
+                    site = str(wf.get("site", "site"))
+                    py = (
+                        "import subprocess; subprocess.Popen([\"xdg-open\", "
+                        + json.dumps(url)
+                        + "], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+                    )
+                    label = site.capitalize()
+                else:
+                    py = r'''
 import json, shutil, subprocess, os
 url = "https://www.messenger.com/"
 candidates = ["messenger", "caprine", "facebook-messenger"]
 found = next((c for c in candidates if shutil.which(c)), None)
-# also check common snap path
 if not found:
     for c in ["/snap/bin/messenger", "/snap/bin/caprine"]:
         if os.path.exists(c):
@@ -1112,6 +1214,7 @@ else:
     subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(json.dumps({"opened":"web","target":url}))
 '''.strip()
+                    label = "Messenger"
                 encoded = base64.b64encode(py.encode("utf-8")).decode("ascii")
                 tool_calls = [{
                     "name": "ubuntu.exec",
@@ -1119,7 +1222,7 @@ else:
                         "command": "python3 -c " + json.dumps(
                             "import base64; exec(base64.b64decode(" + json.dumps(encoded) + ").decode())"
                         ),
-                        "label": "Messenger",
+                        "label": label,
                         "action": "opened",
                     },
                     "approved": True,
@@ -1127,10 +1230,17 @@ else:
                 }]
                 continued_workflow = wf
             else:
-                new_wf = self._parse_messenger_workflow(request.message)
+                new_wf = self._parse_browser_type_request(request.message)
+                if not new_wf:
+                    new_wf = self._parse_messenger_workflow(request.message)
                 if new_wf:
                     self._pending_workflows[session_key] = new_wf
-                    llm_result = type("R", (), {"text": self._messenger_instructions(new_wf), "model_id": "deterministic", "used_fallback": False})()
+                    question = (
+                        self._browser_type_question(new_wf)
+                        if new_wf.get("kind") == "browser_type"
+                        else self._messenger_instructions(new_wf)
+                    )
+                    llm_result = type("R", (), {"text": question, "model_id": "deterministic", "used_fallback": False})()
                     plan = self._attach_tool_steps(plan, [])
                     verification = self._verify(llm_result.text, understanding, memory_hits, [])
                     self._remember_interaction(request, llm_result.text, understanding)
@@ -1206,6 +1316,11 @@ else:
                     detail = str(args.get("path") or args.get("target") or args.get("package") or "")
                 parts.append(f"{result.tool}" + (f" ({detail})" if detail else ""))
             llm_result.text = "Approved and done: " + ", ".join(parts) + "."
+        elif self._is_bare_approval(request.message) and not retried_approval and not tool_results:
+            llm_result.text = (
+                "There is nothing waiting for approval. Send the command again and I will ask "
+                "if approval is needed."
+            )
         elif not tool_calls and self._is_ubuntu_control_question(request.message):
             llm_result.text = (
                 "Yes. I can control Ubuntu from chat. I can create, read, write, append, and delete files, "
@@ -1225,6 +1340,9 @@ else:
                     "cannot execute",
                     "can't execute",
                     "cannot directly",
+                    "cannot open external",
+                    "cannot interact",
+                    "cannot type",
                     "i cannot",
                     "run this in your terminal",
                     "run the command manually",
@@ -1237,7 +1355,18 @@ else:
         read_ok = [r for r in tool_results if r.tool == "ubuntu.read" and r.ok]
         read_failed = [r for r in tool_results if r.tool == "ubuntu.read" and not r.ok]
         if 'continued_workflow' in locals() and continued_workflow:
-            if tool_results and all(r.ok for r in tool_results):
+            if continued_workflow.get("kind") == "browser_type":
+                url = str(continued_workflow.get("url", ""))
+                query = str(continued_workflow.get("query", ""))
+                if tool_results and all(r.ok for r in tool_results):
+                    llm_result.text = (
+                        f"Opened {url} on Ubuntu.\n"
+                        f"I did not type into the page. xdotool is not installed, so I cannot reliably type there. "
+                        f"Please type \"{query}\" in the site's box, or reply 'install xdotool' if you want me to try browser automation."
+                    )
+                else:
+                    llm_result.text = f"I could not open {url} on Ubuntu. Check the worker and try again."
+            elif tool_results and all(r.ok for r in tool_results):
                 target = str(continued_workflow.get("target") or "").strip()
                 scope = f"unread messages from {target}" if continued_workflow.get("unread_only") and target else (
                     f"last {int(continued_workflow.get('recent') or 10)} messages from {target}" if target else "the messages you asked for"
@@ -1286,45 +1415,65 @@ else:
                         paths.append(path)
                 llm_result.text = "Added to " + ", ".join(paths) + "."
             else:
-                app_ok = [
-                    call
+                exec_failed = [
+                    (call, result)
                     for call, result in zip(tool_calls, tool_results)
-                    if result.ok
-                    and isinstance(call.get("arguments"), dict)
-                    and call["arguments"].get("label")
+                    if result.tool == "ubuntu.exec"
+                    and isinstance(result.output, dict)
+                    and result.output.get("returncode") not in (0, None)
                 ]
-                if app_ok:
-                    actions: list[str] = []
-                    for call in app_ok:
-                        args = call["arguments"]
-                        actions.append(
-                            f"{str(args.get('action', 'opened')).capitalize()} {args.get('label', 'app')}"
-                        )
-                    llm_result.text = " and ".join(actions) + " on Ubuntu."
+                if exec_failed:
+                    blocks: list[str] = []
+                    for call, result in exec_failed:
+                        command = str((call.get("arguments") or {}).get("command", ""))
+                        output = result.output if isinstance(result.output, dict) else {}
+                        code = output.get("returncode")
+                        detail = str(output.get("stderr", "")).strip() or str(output.get("stdout", "")).strip()
+                        line = f"Command failed (exit {code}): `{command}`"
+                        if detail:
+                            line += "\n```\n" + detail + "\n```"
+                        blocks.append(line)
+                    llm_result.text = "\n\n".join(blocks) + "\nI did not complete that action."
                 else:
-                    exec_ok = [
-                        (call, result)
+                    app_ok = [
+                        call
                         for call, result in zip(tool_calls, tool_results)
                         if result.ok
-                        and result.tool == "ubuntu.exec"
                         and isinstance(call.get("arguments"), dict)
-                        and call["arguments"].get("command")
-                        and not call["arguments"].get("label")
+                        and call["arguments"].get("label")
                     ]
-                    if exec_ok:
-                        blocks: list[str] = []
-                        for call, result in exec_ok:
-                            command = str(call["arguments"]["command"])
-                            output = result.output if isinstance(result.output, dict) else {}
-                            stdout = str(output.get("stdout", "")).strip()
-                            code = output.get("returncode", 0)
-                            line = "Ran on Ubuntu: `" + command + "`"
-                            if stdout:
-                                line += "\n```\n" + stdout + "\n```"
-                            if code not in (0, None):
-                                line += f"\nExit code: {code}"
-                            blocks.append(line)
-                        llm_result.text = "\n\n".join(blocks)
+                    if app_ok:
+                        actions: list[str] = []
+                        for call in app_ok:
+                            args = call["arguments"]
+                            actions.append(
+                                f"{str(args.get('action', 'opened')).capitalize()} {args.get('label', 'app')}"
+                            )
+                        llm_result.text = " and ".join(actions) + " on Ubuntu."
+                    else:
+                        exec_ok = [
+                            (call, result)
+                            for call, result in zip(tool_calls, tool_results)
+                            if result.ok
+                            and result.tool == "ubuntu.exec"
+                            and isinstance(call.get("arguments"), dict)
+                            and call["arguments"].get("command")
+                            and not call["arguments"].get("label")
+                        ]
+                        if exec_ok:
+                            blocks: list[str] = []
+                            for call, result in exec_ok:
+                                command = str(call["arguments"]["command"])
+                                output = result.output if isinstance(result.output, dict) else {}
+                                stdout = str(output.get("stdout", "")).strip()
+                                code = output.get("returncode", 0)
+                                line = "Ran on Ubuntu: `" + command + "`"
+                                if stdout:
+                                    line += "\n```\n" + stdout + "\n```"
+                                if code not in (0, None):
+                                    line += f"\nExit code: {code}"
+                                blocks.append(line)
+                            llm_result.text = "\n\n".join(blocks)
 
         verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
         self._remember_interaction(request, llm_result.text, understanding)
