@@ -144,6 +144,22 @@ def test_exec_command_parser_requires_approval_for_unsafe() -> None:
     assert call["approved"] is False
 
 
+def test_messenger_workflow_asks_scope_then_opens_on_done() -> None:
+    orch = make_orchestrator("ok")
+    sid = "messenger-session"
+    r1 = orch.handle_chat(ChatRequest(message="i want to know message on messenger", session_id=sid))
+    assert r1.tool_results == []
+    assert "log in yourself" in r1.reply.lower()
+    assert "reply 'done'" in r1.reply.lower()
+
+    r2 = orch.handle_chat(ChatRequest(message="done", session_id=sid))
+    assert [r.tool for r in r2.tool_results] == ["ubuntu.exec"]
+    assert r2.tool_results[0].ok is True
+    assert orch.tools.calls[-1][1]["label"] == "Messenger"
+    assert "Opened Messenger on Ubuntu" in r2.reply
+    assert "I will not type passwords/2FA" in r2.reply
+
+
 def test_run_ls_uses_exec_not_list_parser() -> None:
     orch = make_orchestrator()
     res = orch.handle_chat(ChatRequest(message="run ls -la on ubuntu", session_id="exec-ls-session"))

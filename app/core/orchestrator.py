@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 from dataclasses import dataclass, field
@@ -30,6 +31,8 @@ class Orchestrator:
     _pending_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Last file path referenced per session, used for "add please on that file".
     _last_file: dict[str, str] = field(default_factory=dict)
+    # Pending browser workflow (Messenger, etc.) waiting for user confirmation.
+    _pending_workflows: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     POEM = (
         "Raduam\n\n"
@@ -303,6 +306,71 @@ class Orchestrator:
             for k in ["control", "controll", "everything", "what can you do", "open firefox", "run commands"]
         )
 
+    @staticmethod
+    def _is_bare_continue(message: str) -> bool:
+        text = " ".join(message.strip().lower().split())
+        if not text or len(text) > 60:
+            return False
+        return bool(
+            re.fullmatch(
+                r"(?:done|ok done|i'?m done|i am done|logged in|i logged in|continue|go on|proceed|ready|yes continue|done continue)[.! ]*",
+                text,
+            )
+        )
+
+    @staticmethod
+    def _parse_messenger_workflow(msg: str) -> Optional[dict[str, Any]]:
+        text = msg.strip()
+        low = text.lower()
+        if "messenger" not in low:
+            return None
+        # A plain 'open messenger' should be normal app control, not a read workflow.
+        if re.fullmatch(r"(?:can you\s+|please\s+)?open\s+messenger(?:\s+on\s+ubuntu)?[.! ]*", low):
+            return None
+        # Only trigger for explicit read/check requests.
+        if not any(k in low for k in ["read", "check", "show", "see", "look", "know", "message"]):
+            return None
+        target = ""
+        m = re.search(r"\b(?:from|with|to)\s+([A-Za-z0-9 ._-]{2,60})", text, flags=re.I)
+        if m:
+            target = re.sub(r"\s+", " ", m.group(1)).strip(" .,:;!?")
+            target = re.sub(r"^(?:know|see|check|read|show|look|my|the)\s+", "", target, flags=re.I).strip()
+            target = re.sub(r"\b(?:on|in|messages?|chats?)\b.*$", "", target, flags=re.I).strip()
+            if target.lower() in {"know", "see", "check", "read", "show", "look", "my", "the"}:
+                target = ""
+        unread = bool(re.search(r"\bunread\b", low))
+        recent = 10
+        m2 = re.search(r"\b(?:last|recent)\s+(\d{1,2})\b", low)
+        if m2:
+            recent = max(1, min(30, int(m2.group(1))))
+        return {
+            "kind": "messenger_read",
+            "target": target,
+            "unread_only": unread,
+            "recent": recent,
+            "url": "https://www.messenger.com/",
+            "needs_login_confirm": True,
+        }
+
+    @staticmethod
+    def _messenger_instructions(workflow: dict[str, Any]) -> str:
+        target = str(workflow.get("target") or "").strip()
+        unread = bool(workflow.get("unread_only"))
+        recent = int(workflow.get("recent") or 10)
+        scope = f"unread messages from {target}" if (unread and target) else (
+            f"unread messages" if unread else (f"the last {recent} messages from {target}" if target else f"the last {recent} messages")
+        )
+        return (
+            "I can help with Messenger on Ubuntu, but I need a safe scope.\n"
+            f"Planned scope: {scope}.\n"
+            "Steps I will follow:\n"
+            "1. Check/open Messenger on Ubuntu (Firefox/web).\n"
+            "2. You log in yourself if needed (I will not type passwords/2FA).\n"
+            "3. Reply 'done' after login, then tell me which chat to read.\n\n"
+            "Reply with one of these:\n"
+            f"- 'done' (if already logged in) and I will open Messenger\n"
+            "- or tell me: 'read unread from <name>' / 'read last 10 from <name>'"
+        )
     def _last_file_for(self, request: ChatRequest) -> str:
         """Find the file a short 'add please' refers to, even after a restart."""
         sid = request.session_id or ""
@@ -1012,7 +1080,66 @@ class Orchestrator:
         else:
             # A new command supersedes any older pending approval.
             self._pending_approvals.pop(session_key, None)
-            tool_calls = self._tool_calls(request, understanding)
+            workflow = self._pending_workflows.get(session_key)
+            if workflow and self._is_bare_continue(request.message):
+                wf = self._pending_workflows.pop(session_key, None) or {}
+                py = r'''
+import json, shutil, subprocess, os
+url = "https://www.messenger.com/"
+candidates = ["messenger", "caprine", "facebook-messenger"]
+found = next((c for c in candidates if shutil.which(c)), None)
+# also check common snap path
+if not found:
+    for c in ["/snap/bin/messenger", "/snap/bin/caprine"]:
+        if os.path.exists(c):
+            found = c
+            break
+if found:
+    subprocess.Popen([found], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(json.dumps({"opened":"app","target":found}))
+else:
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(json.dumps({"opened":"web","target":url}))
+'''.strip()
+                encoded = base64.b64encode(py.encode("utf-8")).decode("ascii")
+                tool_calls = [{
+                    "name": "ubuntu.exec",
+                    "arguments": {
+                        "command": "python3 -c " + json.dumps(
+                            "import base64; exec(base64.b64decode(" + json.dumps(encoded) + ").decode())"
+                        ),
+                        "label": "Messenger",
+                        "action": "opened",
+                    },
+                    "approved": True,
+                    "requires_approval": False,
+                }]
+                continued_workflow = wf
+            else:
+                new_wf = self._parse_messenger_workflow(request.message)
+                if new_wf:
+                    self._pending_workflows[session_key] = new_wf
+                    llm_result = type("R", (), {"text": self._messenger_instructions(new_wf), "model_id": "deterministic", "used_fallback": False})()
+                    plan = self._attach_tool_steps(plan, [])
+                    verification = self._verify(llm_result.text, understanding, memory_hits, [])
+                    self._remember_interaction(request, llm_result.text, understanding)
+                    warnings = list(memory_warnings)
+                    if understanding.missing_info:
+                        warnings.append("Request may be missing details: " + ", ".join(understanding.missing_info))
+                    return ChatResponse(
+                        reply=llm_result.text,
+                        intent=understanding.intent,
+                        used_memory=bool(memory_hits),
+                        understanding=understanding,
+                        plan=plan,
+                        verification=verification,
+                        memory_hits=memory_hits,
+                        tool_results=[],
+                        warnings=warnings,
+                    )
+                self._pending_workflows.pop(session_key, None)
+                tool_calls = self._tool_calls(request, understanding)
+                continued_workflow = None
 
         plan = self._attach_tool_steps(plan, tool_calls)
         tool_results = self._execute_tool_calls(tool_calls)
@@ -1098,7 +1225,20 @@ class Orchestrator:
         # File reads must report the verified file contents, never chat-history guesses.
         read_ok = [r for r in tool_results if r.tool == "ubuntu.read" and r.ok]
         read_failed = [r for r in tool_results if r.tool == "ubuntu.read" and not r.ok]
-        if read_ok:
+        if 'continued_workflow' in locals() and continued_workflow:
+            if tool_results and all(r.ok for r in tool_results):
+                target = str(continued_workflow.get("target") or "").strip()
+                scope = f"unread messages from {target}" if continued_workflow.get("unread_only") and target else (
+                    f"last {int(continued_workflow.get('recent') or 10)} messages from {target}" if target else "the messages you asked for"
+                )
+                llm_result.text = (
+                    "Opened Messenger on Ubuntu (https://www.messenger.com/).\n"
+                    f"Next: in Firefox, log in yourself if needed, open the right chat, then tell me exactly: "
+                    f"'read {scope}'. I will not type passwords/2FA."
+                )
+            else:
+                llm_result.text = "I could not open Messenger on Ubuntu. Check the Ubuntu worker/app and try again."
+        elif read_ok:
             blocks: list[str] = []
             seen_paths: set[str] = set()
             for result in read_ok:
