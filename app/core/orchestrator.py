@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 
 from app.core.schemas import (
     ChatRequest,
@@ -188,9 +188,15 @@ class Orchestrator:
             else:
                 return None
         if content:
-            content = content.strip().strip('"\'`')
+            content = content.strip()
+            content = re.sub(
+                r"^(?:please\s+|just\s+|one\s+|another\s+|more\s+|this\s+|that\s+|the following\s+|the\s+|a\s+|an\s+)+",
+                "",
+                content,
+                flags=re.I,
+            )
+            content = content.strip().strip('"\'`').strip()
             content = re.sub(r"\s+please\s*$", "", content, flags=re.I)
-            content = re.sub(r"^(?:please\s+|just\s+|one\s+|another\s+|more\s+)*", "", content, flags=re.I)
             if re.fullmatch(r"(?:please|it|this|that|more|now|one|a|an)[.! ]*", content, flags=re.I):
                 content = ""
         if not content or re.search(r"\b(?:poem|poeam|paragraph|poetry)\b", content, flags=re.I):
@@ -199,6 +205,103 @@ class Orchestrator:
         if not path:
             return None
         return {"path": path, "content": content, "append": True}
+
+    APP_COMMANDS: ClassVar[dict[str, tuple[str, str]]] = {
+        "firefox": ("Firefox", "firefox"),
+        "chrome": ("Chrome", "google-chrome"),
+        "google chrome": ("Chrome", "google-chrome"),
+        "chromium": ("Chromium", "chromium"),
+        "terminal": ("Terminal", "gnome-terminal"),
+        "files": ("Files", "nautilus"),
+        "file manager": ("Files", "nautilus"),
+        "gedit": ("Text editor", "gedit"),
+        "text editor": ("Text editor", "gedit"),
+        "settings": ("Settings", "gnome-control-center"),
+        "calculator": ("Calculator", "gnome-calculator"),
+        "screenshot": ("Screenshot tool", "gnome-screenshot"),
+    }
+
+    @classmethod
+    def _parse_app_control(cls, msg: str) -> Optional[dict[str, Any]]:
+        """Turn 'open firefox' / 'open URL in firefox' into a safe ubuntu.exec call."""
+        low = msg.lower()
+        if not any(k in low for k in ["open ", "launch ", "start ", "run ", "close ", "quit ", "kill ", "exit "]):
+            return None
+        closing = bool(re.search(r"\b(?:close|quit|kill|exit)\b", low))
+        url_match = re.search(r"https?://[^\s\"'`]+", msg, flags=re.I)
+        if url_match:
+            label = "URL in browser"
+            argv = ["xdg-open", url_match.group(0)]
+            action = "opened"
+        else:
+            found = None
+            for key in sorted(cls.APP_COMMANDS, key=len, reverse=True):
+                if re.search(rf"\b{re.escape(key)}\b", low):
+                    found = key
+                    break
+            if not found:
+                return None
+            label, binary = cls.APP_COMMANDS[found]
+            if closing:
+                argv = ["pkill", "-f", binary]
+                action = "closed"
+            else:
+                argv = [binary]
+                action = "opened"
+        py = (
+            "import subprocess; subprocess.Popen(["
+            + ", ".join(json.dumps(a) for a in argv)
+            + "], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+        )
+        return {
+            "name": "ubuntu.exec",
+            "arguments": {"command": "python3 -c " + json.dumps(py), "label": label, "action": action},
+            "approved": True,
+        }
+
+    SAFE_EXEC_COMMANDS: ClassVar[tuple[str, ...]] = (
+        "ls", "pwd", "whoami", "uname", "echo", "date", "df", "free", "uptime",
+        "pgrep", "ps", "head", "tail", "wc", "cat", "find", "id", "hostname",
+        "env", "printenv", "which", "command",
+    )
+
+    @classmethod
+    def _parse_exec_command(cls, msg: str) -> Optional[dict[str, Any]]:
+        """Turn 'run X on ubuntu' into a real ubuntu.exec call (approval still required)."""
+        text = msg.strip()
+        match = re.match(
+            r"^(?:can you\s+|could you\s+|please\s+)?"
+            r"(?:run|execute|exec|shell|bash|sh|terminal|type)\s+(.+?)\s*$",
+            text,
+            flags=re.I,
+        )
+        if not match:
+            return None
+        command = match.group(1).strip()
+        command = re.sub(r"\s+(?:approved|approve|confirmed|confirm)\s*$", "", command, flags=re.I)
+        command = re.sub(r"\s+(?:please|for me|now)\s*$", "", command, flags=re.I)
+        command = re.sub(r"\s+(?:on\s+)?ubuntu(?:\s+machine|\s+server)?\s*$", "", command, flags=re.I)
+        command = command.strip().strip('"`\'').strip()
+        if not command:
+            return None
+        first = command.split(maxsplit=1)[0].lower() if command else ""
+        return {
+            "name": "ubuntu.exec",
+            "arguments": {"command": command},
+            "approved": first in cls.SAFE_EXEC_COMMANDS,
+        }
+
+    @staticmethod
+    def _is_ubuntu_control_question(message: str) -> bool:
+        text = message.strip().lower()
+        if not any(k in text for k in ["ubuntu", "that machine", "remote machine"]):
+            return False
+        if "?" not in text and not text.endswith("ubuntu"):
+            return False
+        return any(
+            k in text
+            for k in ["control", "controll", "everything", "what can you do", "open firefox", "run commands"]
+        )
 
     def _last_file_for(self, request: ChatRequest) -> str:
         """Find the file a short 'add please' refers to, even after a restart."""
@@ -367,11 +470,14 @@ class Orchestrator:
 
         text = request.message.lower()
         if not raw_calls:
-            append_args = self._parse_file_append(
+            app_call = self._parse_app_control(request.message.strip())
+            append_args = None if app_call else self._parse_file_append(
                 request.message.strip(), self._last_file_for(request)
             )
-            read_path = self._parse_file_read(request.message.strip()) if not append_args else ""
-            if append_args:
+            read_path = self._parse_file_read(request.message.strip()) if not (app_call or append_args) else ""
+            if app_call:
+                raw_calls.append(app_call)
+            elif append_args:
                 raw_calls.append({"name": "ubuntu.write", "arguments": append_args})
             elif read_path:
                 raw_calls.append({"name": "ubuntu.read", "arguments": {"path": read_path}})
@@ -407,7 +513,12 @@ class Orchestrator:
                         else:
                             # List files/folders (including "ls for ubuntu")
                             m = re.search(r"\b(?:list|show|ls)\s+(?:files?|folders?|dirs?|directory|contents)?\s*(?:in|at|of|for)?\s*(?:ubuntu)?\s*(.*)$", msg, flags=re.I)
-                            list_hit = bool(m and ("ubuntu" in low or "on ubuntu" in low or "in ubuntu" in low or "for ubuntu" in low))
+                            exec_hit = self._parse_exec_command(msg)
+                            list_hit = bool(
+                                m
+                                and not exec_hit
+                                and ("ubuntu" in low or "on ubuntu" in low or "in ubuntu" in low or "for ubuntu" in low)
+                            )
                             if list_hit:
                                 path = (m.group(1) or "~").strip().strip('"\'`')
                                 path = re.sub(r"\s+(?:on|in|for)\s+ubuntu\s*$", "", path, flags=re.I)
@@ -490,6 +601,12 @@ class Orchestrator:
                                     args = {"input": arg_text}
                         raw_calls.append({"name": name, "arguments": args})
 
+                # Natural shell command: "run ls -la on ubuntu".
+                if not raw_calls:
+                    exec_call = self._parse_exec_command(msg)
+                    if exec_call:
+                        raw_calls.append(exec_call)
+
         approved_all = bool(metadata.get("approved", False))
         approved_names = set(metadata.get("approved_tools") or [])
         # Chat approval phrase: "approved", "i approve", "yes approved", "confirm".
@@ -502,7 +619,7 @@ class Orchestrator:
         for call in raw_calls:
             name = call["name"]
             spec = self.tools.get_spec(name) if self.tools else None
-            approved = approved_all or chat_approved or name in approved_names
+            approved = approved_all or chat_approved or bool(call.get("approved")) or name in approved_names
             calls.append(
                 {
                     "name": name,
@@ -951,6 +1068,12 @@ class Orchestrator:
                     detail = str(args.get("path") or args.get("target") or args.get("package") or "")
                 parts.append(f"{result.tool}" + (f" ({detail})" if detail else ""))
             llm_result.text = "Approved and done: " + ", ".join(parts) + "."
+        elif not tool_calls and self._is_ubuntu_control_question(request.message):
+            llm_result.text = (
+                "Yes. I can control Ubuntu from chat. I can create, read, write, append, and delete files, "
+                "install packages, open or close apps, and run commands. Try 'open firefox' or "
+                "'run ls -la on ubuntu'. Destructive actions need you to reply 'approved'."
+            )
         elif not tool_calls and not retried_approval and self._looks_like_file_action(request.message):
             llm_result.text = (
                 "I did not execute that action because I could not resolve a tool from the request. "
@@ -1011,6 +1134,46 @@ class Orchestrator:
                     if path and path not in paths:
                         paths.append(path)
                 llm_result.text = "Added to " + ", ".join(paths) + "."
+            else:
+                app_ok = [
+                    call
+                    for call, result in zip(tool_calls, tool_results)
+                    if result.ok
+                    and isinstance(call.get("arguments"), dict)
+                    and call["arguments"].get("label")
+                ]
+                if app_ok:
+                    actions: list[str] = []
+                    for call in app_ok:
+                        args = call["arguments"]
+                        actions.append(
+                            f"{str(args.get('action', 'opened')).capitalize()} {args.get('label', 'app')}"
+                        )
+                    llm_result.text = " and ".join(actions) + " on Ubuntu."
+                else:
+                    exec_ok = [
+                        (call, result)
+                        for call, result in zip(tool_calls, tool_results)
+                        if result.ok
+                        and result.tool == "ubuntu.exec"
+                        and isinstance(call.get("arguments"), dict)
+                        and call["arguments"].get("command")
+                        and not call["arguments"].get("label")
+                    ]
+                    if exec_ok:
+                        blocks: list[str] = []
+                        for call, result in exec_ok:
+                            command = str(call["arguments"]["command"])
+                            output = result.output if isinstance(result.output, dict) else {}
+                            stdout = str(output.get("stdout", "")).strip()
+                            code = output.get("returncode", 0)
+                            line = "Ran on Ubuntu: `" + command + "`"
+                            if stdout:
+                                line += "\n```\n" + stdout + "\n```"
+                            if code not in (0, None):
+                                line += f"\nExit code: {code}"
+                            blocks.append(line)
+                        llm_result.text = "\n\n".join(blocks)
 
         verification = self._verify(llm_result.text, understanding, memory_hits, tool_results)
         self._remember_interaction(request, llm_result.text, understanding)

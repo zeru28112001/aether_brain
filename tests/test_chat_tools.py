@@ -98,6 +98,87 @@ def test_file_append_parser(message: str, path: str, explicit: str | None) -> No
         assert parsed["content"] == explicit
 
 
+def test_append_strips_leading_this_and_quotes() -> None:
+    parsed = Orchestrator._parse_file_append('add this "hello world" into note.txt', "")
+    assert parsed == {"path": "~/note.txt", "content": "hello world", "append": True}
+
+
+@pytest.mark.parametrize(
+    ("message", "label", "action"),
+    [
+        ("open firefox", "Firefox", "opened"),
+        ("close firefox", "Firefox", "closed"),
+        ("open terminal", "Terminal", "opened"),
+        ("open https://example.com", "URL in browser", "opened"),
+    ],
+)
+def test_app_control_parser(message: str, label: str, action: str) -> None:
+    call = Orchestrator._parse_app_control(message)
+    assert call is not None
+    assert call["name"] == "ubuntu.exec"
+    assert call["approved"] is True
+    assert call["arguments"]["label"] == label
+    assert call["arguments"]["action"] == action
+    assert "python3 -c" in call["arguments"]["command"]
+
+
+def test_exec_command_parser() -> None:
+    call = Orchestrator._parse_exec_command("run ls -la on ubuntu")
+    assert call is not None
+    assert call["name"] == "ubuntu.exec"
+    assert call["arguments"] == {"command": "ls -la"}
+    assert call["approved"] is True
+
+
+def test_exec_command_parser_strips_approval() -> None:
+    call = Orchestrator._parse_exec_command("execute uptime on ubuntu approved")
+    assert call is not None
+    assert call["arguments"]["command"] == "uptime"
+    assert call["approved"] is True
+
+
+def test_exec_command_parser_requires_approval_for_unsafe() -> None:
+    call = Orchestrator._parse_exec_command("run reboot on ubuntu")
+    assert call is not None
+    assert call["arguments"]["command"] == "reboot"
+    assert call["approved"] is False
+
+
+def test_run_ls_uses_exec_not_list_parser() -> None:
+    orch = make_orchestrator()
+    res = orch.handle_chat(ChatRequest(message="run ls -la on ubuntu", session_id="exec-ls-session"))
+    assert [r.tool for r in res.tool_results] == ["ubuntu.exec"]
+    assert orch.tools.calls[0][1]["command"] == "ls -la"
+
+
+def test_chat_runs_shell_command_on_ubuntu() -> None:
+    orch = make_orchestrator("I cannot run terminal commands")
+    res = orch.handle_chat(ChatRequest(message="run echo hello on ubuntu", session_id="exec-session"))
+    assert [r.tool for r in res.tool_results] == ["ubuntu.exec"]
+    assert res.tool_results[0].ok is True
+    assert orch.tools.calls[0][1]["command"] == "echo hello"
+    assert res.reply.startswith("Ran on Ubuntu: `echo hello`")
+
+
+def test_ubuntu_control_question_never_hallucinates_cannot() -> None:
+    orch = make_orchestrator("I cannot control Ubuntu")
+    res = orch.handle_chat(
+        ChatRequest(message="i want to controll everything on that ubuntu", session_id="control-session")
+    )
+    assert res.tool_results == []
+    assert res.reply.startswith("Yes. I can control Ubuntu from chat.")
+    assert "cannot" not in res.reply.lower()
+
+
+def test_chat_opens_app_without_hallucination() -> None:
+    orch = make_orchestrator("I cannot open apps directly")
+    res = orch.handle_chat(ChatRequest(message="open firefox", session_id="app-session"))
+    assert [r.tool for r in res.tool_results] == ["ubuntu.exec"]
+    assert res.tool_results[0].ok is True
+    assert orch.tools.calls[-1][2] is True
+    assert res.reply.startswith("Opened Firefox")
+
+
 def test_chat_appends_poem_from_context() -> None:
     orch = make_orchestrator("I cannot modify files")
     sid = "append-session"
