@@ -231,10 +231,21 @@ class Orchestrator:
         if not any(k in low for k in ["open ", "launch ", "start ", "run ", "close ", "quit ", "kill ", "exit "]):
             return None
         closing = bool(re.search(r"\b(?:close|quit|kill|exit)\b", low))
+        url = ""
         url_match = re.search(r"https?://[^\s\"'`]+", msg, flags=re.I)
         if url_match:
-            label = "URL in browser"
-            argv = ["xdg-open", url_match.group(0)]
+            url = url_match.group(0)
+        else:
+            domain_match = re.search(
+                r"\b(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s\"'`]*)?)\b",
+                msg,
+                flags=re.I,
+            )
+            if domain_match and re.search(r"\.(?:com|org|net|io|dev|edu|gov|co|app|ai|me)\b", domain_match.group(1), flags=re.I):
+                url = "https://" + domain_match.group(1)
+        if url:
+            label = url
+            argv = ["xdg-open", url]
             action = "opened"
         else:
             found = None

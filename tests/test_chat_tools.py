@@ -109,7 +109,8 @@ def test_append_strips_leading_this_and_quotes() -> None:
         ("open firefox", "Firefox", "opened"),
         ("close firefox", "Firefox", "closed"),
         ("open terminal", "Terminal", "opened"),
-        ("open https://example.com", "URL in browser", "opened"),
+        ("open https://example.com", "https://example.com", "opened"),
+        ("open chatgpt.com", "https://chatgpt.com", "opened"),
     ],
 )
 def test_app_control_parser(message: str, label: str, action: str) -> None:
